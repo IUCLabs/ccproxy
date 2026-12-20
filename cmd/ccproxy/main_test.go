@@ -1,12 +1,30 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+const runMainEnv = "CCPROXY_TEST_RUN_MAIN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(runMainEnv) != "" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
 
 func run(ctx context.Context, args ...string) (string, error) {
 	var out bytes.Buffer
@@ -52,5 +70,70 @@ func TestServeReportsAddressInUse(t *testing.T) {
 
 	if _, err := run(t.Context(), "serve"); err == nil {
 		t.Fatal("serve succeeded on an address already in use")
+	}
+}
+
+func TestSecondSignalKillsDrainingServer(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "serve")
+	cmd.Env = append(os.Environ(), runMainEnv+"=1", "LISTEN_ADDR=127.0.0.1:0")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read startup log: %v", err)
+	}
+	var started struct{ Addr string }
+	if err := json.Unmarshal(line, &started); err != nil {
+		t.Fatalf("startup log %q: %v", line, err)
+	}
+
+	// a request whose body never arrives holds the drain open
+	held, err := net.Dial("tcp", started.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = held.Close() }()
+	if _, err := io.WriteString(held, "GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// connections are accepted in order, so this reply proves held was accepted
+	resp, err := http.Get("http://" + started.Addr + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		c, err := net.Dial("tcp", started.Addr)
+		if err != nil {
+			break
+		}
+		_ = c.Close()
+	}
+
+	// repeat the signal: default handling returns shortly after the drain starts
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	for done := false; !done; {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-exited:
+			done = true
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+		t.Errorf("server ended with %v, want it killed by the second SIGTERM", cmd.ProcessState)
 	}
 }

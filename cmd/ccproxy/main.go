@@ -22,6 +22,8 @@ var version = "dev"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// a second signal kills the process instead of waiting for the drain
+	context.AfterFunc(ctx, stop)
 
 	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		os.Exit(1)

@@ -18,7 +18,8 @@ make build
 | `GET /readyz` | Readiness |
 
 Every other path returns 404. On SIGINT or SIGTERM the server stops accepting
-connections and waits up to 10 seconds for requests in flight.
+connections and waits up to 10 seconds for requests in flight. A second signal
+ends it at once.
 
 ## Configuration
 
@@ -38,5 +39,5 @@ make docker       # load the image into the local Docker daemon
 ## Releases
 
 Maintainers run `make patch`, `make minor` or `make major` on an up-to-date
-`main`. It publishes a GitHub release and pushes its `vX.Y.Z` tag, which builds
-`ghcr.io/iuclabs/ccproxy:<tag>` with [ko](https://ko.build) and moves `latest`.
+`main`. It publishes a GitHub release, which creates its `vX.Y.Z` tag. The tag
+builds `ghcr.io/iuclabs/ccproxy:<tag>` with [ko](https://ko.build) and moves `latest`.

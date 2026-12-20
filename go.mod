@@ -1,6 +1,6 @@
 module github.com/IUCLabs/ccproxy
 
-go 1.25.9
+go 1.26.12
 
 require github.com/spf13/cobra v1.10.2
 

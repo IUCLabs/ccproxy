@@ -1,14 +1,14 @@
 BINARY  := ccproxy
 DIST    := dist
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-GOFLAGS := -trimpath -ldflags="-s -w -X main.version=$(VERSION)"
+BUILD_FLAGS := -trimpath -ldflags="-s -w -X main.version=$(VERSION)"
 
 .PHONY: all build test lint pre-commit fmt clean docker patch minor major
 
 all: build
 
 build:
-	CGO_ENABLED=0 go build $(GOFLAGS) -o $(DIST)/$(BINARY) ./cmd/ccproxy
+	CGO_ENABLED=0 go build $(BUILD_FLAGS) -o $(DIST)/$(BINARY) ./cmd/ccproxy
 
 test:
 	go test -race -count=1 ./...
@@ -33,8 +33,7 @@ docker:
 
 DEFAULT_BRANCH ?= main
 
-# Publish the release with generated notes, then push the tag; no workflow
-# fills the release, so it is not drafted.
+# Publish the release with generated notes; GitHub creates the tag with it.
 patch minor major:
 	@git fetch --quiet --tags origin $(DEFAULT_BRANCH)
 	@test "$$(git branch --show-current)" = "$(DEFAULT_BRANCH)" || { echo "ERROR: not on $(DEFAULT_BRANCH)"; exit 1; }
@@ -46,5 +45,4 @@ patch minor major:
 		else if (b == "minor") print "v" $$1 "." ($$2+1) ".0"; \
 		else print "v" $$1 "." $$2 "." ($$3+1) }'); \
 	SHA=$$(git rev-parse HEAD); \
-	gh release create "$$NEW" --target "$$SHA" --generate-notes --title "$$NEW" || exit 1; \
-	git push origin "$$SHA:refs/tags/$$NEW" || { gh release delete "$$NEW" --yes; exit 1; }
+	gh release create "$$NEW" --target "$$SHA" --generate-notes --title "$$NEW"
