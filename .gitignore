@@ -1,0 +1,4 @@
+/bin/
+/dist/
+# anchored so cmd/ccproxy is not ignored
+/ccproxy
