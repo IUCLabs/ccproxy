@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// DefaultDrainTimeout matches Claude Code's default per-request budget
-// (API_TIMEOUT_MS, 10 minutes), so a response in flight at shutdown can finish.
+// DefaultDrainTimeout reuses Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
 const DefaultDrainTimeout = 10 * time.Minute
 
 // Config is the resolved server configuration.

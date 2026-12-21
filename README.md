@@ -38,9 +38,10 @@ finish. A second signal ends it at once. In Kubernetes, set
 `terminationGracePeriodSeconds` a little above `DRAIN_TIMEOUT`.
 
 ccproxy waits up to 10 minutes for the upstream's response headers, the same
-limit as Claude Code's default `API_TIMEOUT_MS`. A non-streaming reply sends
-its headers only once it is generated. Once headers arrive, a response is
-never cut short.
+as Claude Code's default `API_TIMEOUT_MS`, which bounds each request attempt's
+wait for headers, not how long a stream runs. A non-streaming reply sends its
+headers only once it is generated. ccproxy sets no timeout on the response
+body; only the shutdown drain can end a stream early.
 
 ## Configuration
 

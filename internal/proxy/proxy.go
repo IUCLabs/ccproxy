@@ -16,9 +16,7 @@ import (
 	"time"
 )
 
-// ResponseHeaderTimeout is how long the upstream has to send response headers.
-// It matches the 10-minute header wait of Claude Code (API_TIMEOUT_MS) and the
-// Anthropic SDKs, since a non-streaming reply only sends headers once generated.
+// ResponseHeaderTimeout matches Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
 const ResponseHeaderTimeout = 10 * time.Minute
 
 // OAuthBeta is the anthropic-beta flag that lets the upstream accept an OAuth

@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/IUCLabs/ccproxy/internal/config"
 )
 
 // APIRoutes are the Anthropic API routes served by the proxy.
@@ -18,7 +20,7 @@ var APIRoutes = []string{
 
 // Options configures Serve.
 type Options struct {
-	// DrainTimeout bounds how long shutdown waits for requests in flight.
+	// DrainTimeout bounds how long shutdown waits for requests in flight; <= 0 means config.DefaultDrainTimeout.
 	DrainTimeout time.Duration
 	// Ready reports an error while the server cannot serve API requests; nil
 	// means always ready.
@@ -50,7 +52,11 @@ func Handler(api http.Handler, ready func() error) http.Handler {
 // Serve handles requests on ln until ctx is cancelled, then waits up to
 // opts.DrainTimeout for in-flight requests.
 func Serve(ctx context.Context, ln net.Listener, api http.Handler, opts Options) error {
-	return serve(ctx, ln, Handler(api, opts.Ready), opts.DrainTimeout)
+	drain := opts.DrainTimeout
+	if drain <= 0 {
+		drain = config.DefaultDrainTimeout
+	}
+	return serve(ctx, ln, Handler(api, opts.Ready), drain)
 }
 
 func serve(ctx context.Context, ln net.Listener, h http.Handler, drain time.Duration) error {
