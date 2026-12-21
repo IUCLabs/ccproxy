@@ -3,8 +3,9 @@
 Anthropic-compatible proxy that issues virtual API keys backed by Claude subscriptions.
 
 **Status:** early development. The proxy forwards requests for one subscription
-and a fixed set of keys from a development config file. Key issuance, the
-Postgres store and Vault are not implemented yet.
+and a fixed set of keys from a development config file. A Postgres store for
+subscriptions, roles and keys exists but is not wired in yet. Key issuance and
+Vault are not implemented yet.
 
 Claude Code is the only supported client. ccproxy never changes a request's
 identity, user agent or system prompt.

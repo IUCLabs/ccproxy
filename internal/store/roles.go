@@ -1,0 +1,171 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// Role grants callers matching its bindings keys that use its subscriptions.
+type Role struct {
+	Name          string
+	Subscriptions []string
+	// TTL is the default key lifetime and MaxTTL the ceiling a caller may ask
+	// for; both are whole seconds.
+	TTL    time.Duration
+	MaxTTL time.Duration
+	// MaxKeysPerClient caps active keys per subject; 0 means no cap.
+	MaxKeysPerClient     int
+	BoundServiceAccounts []string
+	BoundGroups          []string
+	BoundEntities        []string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+// ValidateRoleName checks a role name, which is used as a metric label.
+func ValidateRoleName(name string) error {
+	if !identifierRE.MatchString(name) {
+		return invalidf("role name %q must match %s", name, identifierRE)
+	}
+	return nil
+}
+
+// Validate checks the fields PutRole writes.
+func (r Role) Validate() error {
+	if err := ValidateRoleName(r.Name); err != nil {
+		return err
+	}
+	if r.TTL < time.Second || r.TTL%time.Second != 0 {
+		return invalidf("ttl must be a positive whole number of seconds")
+	}
+	if r.MaxTTL < r.TTL || r.MaxTTL%time.Second != 0 {
+		return invalidf("max_ttl must be whole seconds and at least ttl")
+	}
+	if r.MaxKeysPerClient < 0 {
+		return invalidf("max_keys_per_client must not be negative")
+	}
+	seen := map[string]bool{}
+	for _, name := range r.Subscriptions {
+		if err := ValidateSubscriptionName(name); err != nil {
+			return err
+		}
+		if seen[name] {
+			return invalidf("subscriptions has a duplicate entry")
+		}
+		seen[name] = true
+	}
+	for field, list := range map[string][]string{
+		"bound_service_accounts": r.BoundServiceAccounts,
+		"bound_groups":           r.BoundGroups,
+		"bound_entities":         r.BoundEntities,
+	} {
+		for _, v := range list {
+			if v == "" {
+				return invalidf("%s has an empty entry", field)
+			}
+		}
+	}
+	return nil
+}
+
+const roleColumns = `name, subscriptions, ttl_seconds, max_ttl_seconds, max_keys_per_client,
+    bound_service_accounts, bound_groups, bound_entities, created_at, updated_at`
+
+func scanRole(row interface{ Scan(...any) error }) (Role, error) {
+	var r Role
+	var ttl, maxTTL int64
+	err := row.Scan(&r.Name, &r.Subscriptions, &ttl, &maxTTL, &r.MaxKeysPerClient,
+		&r.BoundServiceAccounts, &r.BoundGroups, &r.BoundEntities, &r.CreatedAt, &r.UpdatedAt)
+	r.TTL = time.Duration(ttl) * time.Second
+	r.MaxTTL = time.Duration(maxTTL) * time.Second
+	return r, err
+}
+
+// PutRole creates or replaces a role by name and returns the stored row. Every
+// subscription it names must exist.
+func (s *Store) PutRole(ctx context.Context, r Role) (Role, error) {
+	if err := r.Validate(); err != nil {
+		return Role{}, err
+	}
+	subs := nonNil(r.Subscriptions)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Role{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// KEY SHARE holds off a concurrent DeleteSubscription until this commits.
+	rows, err := tx.Query(ctx, `SELECT name FROM subscriptions WHERE name = ANY ($1) FOR KEY SHARE`, subs)
+	if err != nil {
+		return Role{}, mapErr(err)
+	}
+	found := 0
+	for rows.Next() {
+		found++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return Role{}, mapErr(err)
+	}
+	if missing := len(subs) - found; missing > 0 {
+		return Role{}, fmt.Errorf("%w: role names %d unknown subscription(s)", ErrInvalid, missing)
+	}
+
+	got, err := scanRole(tx.QueryRow(ctx, `
+INSERT INTO roles (name, subscriptions, ttl_seconds, max_ttl_seconds, max_keys_per_client,
+    bound_service_accounts, bound_groups, bound_entities)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (name) DO UPDATE SET
+    subscriptions = EXCLUDED.subscriptions,
+    ttl_seconds = EXCLUDED.ttl_seconds,
+    max_ttl_seconds = EXCLUDED.max_ttl_seconds,
+    max_keys_per_client = EXCLUDED.max_keys_per_client,
+    bound_service_accounts = EXCLUDED.bound_service_accounts,
+    bound_groups = EXCLUDED.bound_groups,
+    bound_entities = EXCLUDED.bound_entities,
+    updated_at = now()
+RETURNING `+roleColumns,
+		r.Name, subs, int64(r.TTL/time.Second), int64(r.MaxTTL/time.Second), r.MaxKeysPerClient,
+		nonNil(r.BoundServiceAccounts), nonNil(r.BoundGroups), nonNil(r.BoundEntities)))
+	if err != nil {
+		return Role{}, mapErr(err)
+	}
+	return got, mapErr(tx.Commit(ctx))
+}
+
+// GetRole returns one role by name.
+func (s *Store) GetRole(ctx context.Context, name string) (Role, error) {
+	got, err := scanRole(s.pool.QueryRow(ctx, `SELECT `+roleColumns+` FROM roles WHERE name = $1`, name))
+	return got, mapErr(err)
+}
+
+// ListRoles returns every role ordered by name.
+func (s *Store) ListRoles(ctx context.Context) ([]Role, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+roleColumns+` FROM roles ORDER BY name`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []Role{}
+	for rows.Next() {
+		r, err := scanRole(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, mapErr(rows.Err())
+}
+
+// DeleteRole removes a role together with every key issued under it.
+func (s *Store) DeleteRole(ctx context.Context, name string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM roles WHERE name = $1`, name)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
