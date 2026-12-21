@@ -71,7 +71,6 @@ func TestLoadRejectsInvalidFiles(t *testing.T) {
 		{"trailing comma", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + good + `"]},`, "after the JSON object"},
 		{"unknown field", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + good + `"],"keys":[]}`, "unknown field"},
 		{"no name", `{"subscription":{"oauth_token":"t"},"key_sha256":["` + good + `"]}`, "required"},
-		{"no token", `{"subscription":{"name":"a"},"key_sha256":["` + good + `"]}`, "required"},
 		{"no keys", `{"subscription":{"name":"a","oauth_token":"t"}}`, "at least one"},
 		{"not hex", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + strings.Repeat("z", 64) + `"]}`, "key_sha256[0]"},
 		{"short hash", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["abcd"]}`, "key_sha256[0]"},
@@ -83,6 +82,22 @@ func TestLoadRejectsInvalidFiles(t *testing.T) {
 				t.Errorf("err = %v, want it to mention %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadWithoutTokenAuthenticatesOnly(t *testing.T) {
+	s, err := Load(write(t, `{"subscription":{"name":"user@example.com"},"key_sha256":["`+hash(key)+`"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.HasToken() {
+		t.Error("HasToken() = true without oauth_token")
+	}
+	if p, err := s.Authenticate(t.Context(), key); err != nil || p.Subscription != "user@example.com" {
+		t.Errorf("Authenticate = %+v, %v", p, err)
+	}
+	if _, err := s.Token(t.Context(), "user@example.com"); err == nil {
+		t.Error("Token succeeded without oauth_token")
 	}
 }
 

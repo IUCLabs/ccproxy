@@ -18,6 +18,7 @@ import (
 	"github.com/IUCLabs/ccproxy/internal/devconfig"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/server"
+	"github.com/IUCLabs/ccproxy/internal/vault"
 )
 
 var version = "dev"
@@ -60,14 +61,34 @@ func newServeCmd() *cobra.Command {
 			}
 
 			keys := &devconfig.Static{}
-			ready := func() error { return errNoKeySource }
 			if cfg.DevConfigFile != "" {
-				ready = nil
 				if keys, err = devconfig.Load(cfg.DevConfigFile); err != nil {
 					return fmt.Errorf("dev config: %w", err)
 				}
 			}
-			api, err := proxy.New(cfg.UpstreamURL, keys, keys, log)
+			var tokens proxy.TokenSource = keys
+			var vc *vault.Client
+			if cfg.Vault.Addr != "" {
+				if keys.HasToken() {
+					return errors.New("dev config: subscription.oauth_token must be omitted when VAULT_ADDR is set")
+				}
+				if vc, err = vault.New(cfg.Vault, log); err != nil {
+					return err
+				}
+				tokens = vc
+			} else if cfg.DevConfigFile != "" && !keys.HasToken() {
+				return errors.New("dev config: subscription.oauth_token is required unless VAULT_ADDR is set")
+			}
+			ready := func() error {
+				if cfg.DevConfigFile == "" {
+					return errNoKeySource
+				}
+				if vc != nil {
+					return vc.Ready()
+				}
+				return nil
+			}
+			api, err := proxy.New(cfg.UpstreamURL, keys, tokens, log)
 			if err != nil {
 				return err
 			}
@@ -79,6 +100,9 @@ func newServeCmd() *cobra.Command {
 			log.Info("ccproxy listening", "version", version, "addr", ln.Addr().String())
 			if cfg.DevConfigFile == "" {
 				log.Warn("DEV_CONFIG_FILE not set; every API request will be rejected")
+			}
+			if vc != nil {
+				go vc.Run(cmd.Context())
 			}
 			return server.Serve(cmd.Context(), ln, api, server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready})
 		},

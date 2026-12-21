@@ -4,8 +4,8 @@ Anthropic-compatible proxy that issues virtual API keys backed by Claude subscri
 
 **Status:** early development. The proxy forwards requests for one subscription
 and a fixed set of keys from a development config file. A Postgres store for
-subscriptions, roles and keys exists but is not wired in yet. Key issuance and
-Vault are not implemented yet.
+subscriptions, roles and keys exists but is not wired in yet. Setup-tokens can
+come from Vault instead of the config file. Key issuance is not implemented yet.
 
 Claude Code is the only supported client. ccproxy never changes a request's
 identity, user agent or system prompt.
@@ -33,7 +33,7 @@ error responses, passes through unchanged. Bodies and credentials are never
 logged.
 
 Every other path returns 404. `/readyz` returns 503 while no key source is
-configured. On SIGINT or SIGTERM the server stops accepting connections and
+configured, or until the first Vault login succeeds when Vault is configured. On SIGINT or SIGTERM the server stops accepting connections and
 waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
 finish. A second signal ends it at once. In Kubernetes, set
 `terminationGracePeriodSeconds` a little above `DRAIN_TIMEOUT`.
@@ -52,8 +52,50 @@ body; only the shutdown drain can end a stream early.
 | `UPSTREAM_URL` | `https://api.anthropic.com` | Anthropic API base URL |
 | `DEV_CONFIG_FILE` | unset | Development config file; without it every API request is rejected |
 | `DRAIN_TIMEOUT` | `10m` | Longest wait for requests in flight at shutdown, as a Go duration |
+| `VAULT_ADDR` | unset | Vault or OpenBao address; set it to read setup-tokens from Vault. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
+| `VAULT_ALLOW_INSECURE_HTTP` | `false` | Allow an `http://` `VAULT_ADDR` or `VAULT_SKIP_VERIFY=true` |
+| `VAULT_K8S_ROLE` | `ccproxy` | Kubernetes auth role |
+| `VAULT_K8S_MOUNT` | `kubernetes` | Kubernetes auth mount path |
+| `VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Service-account JWT, re-read at each login; point it at a projected token if the role checks the audience |
+| `VAULT_KV_MOUNT` | `kv` | KV v2 mount |
+| `VAULT_SUBSCRIPTIONS_PATH` | `service/ccproxy/subscriptions` | KV path holding one secret per subscription, field `oauth_token` |
+| `VAULT_CACHE_TTL` | `5m` | How long a secret read from Vault is reused |
+| `VAULT_REQUEST_TIMEOUT` | `10s` | Longest wait for one Vault login or secret read, retries included |
+
+### Vault
+
+ccproxy logs in with its service-account JWT and logs in again at two thirds of
+the token's lease, or after a 403, at most once every 30 seconds. A denied or
+rejected login is not retried by requests for 30 seconds. A subscription's
+setup-token is read from
+`<VAULT_KV_MOUNT>/data/<VAULT_SUBSCRIPTIONS_PATH>/<name>`, with the name
+escaped in the URL, and cached for `VAULT_CACHE_TTL`.
+
+While Vault is unreachable, slow (past `VAULT_REQUEST_TIMEOUT`), rate-limiting
+or answering 5xx, including during login, a cached secret is served for up to
+an hour past its TTL. A request holding a cached copy waits at most a second
+for a refresh before the copy is served; the refresh carries on in the
+background. After a failed refresh ccproxy waits 30 seconds before
+asking Vault again and serves the cached copy meanwhile, logging one warning
+per attempt. A deleted secret or a denied read is never served from cache; a
+denial is remembered for 30 seconds. Subscription names never appear in logs or
+errors.
+
+The standard Vault client variables such as `VAULT_CACERT`, `VAULT_CAPATH`,
+`VAULT_CLIENT_CERT`, `VAULT_TLS_SERVER_NAME` and `VAULT_NAMESPACE` apply, with
+these exceptions:
+
+- `VAULT_TOKEN` and `VAULT_WRAP_TTL` are ignored.
+- `VAULT_AGENT_ADDR` is rejected at startup: it would replace `VAULT_ADDR`.
+- `VAULT_SKIP_VERIFY=true` is rejected unless `VAULT_ALLOW_INSECURE_HTTP=true`.
+
+```bash
+vault kv put kv/service/ccproxy/subscriptions/user@example.com oauth_token=<claude setup-token>
+```
 
 ### Development config file
+
+Omit `oauth_token` when `VAULT_ADDR` is set; startup fails if both are given.
 
 ```json
 {
