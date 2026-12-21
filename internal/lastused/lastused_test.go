@@ -21,11 +21,15 @@ type fakeToucher struct {
 	err     error
 	ctxErr  []error
 	noDL    bool
+	onTouch func()
 }
 
 func (f *fakeToucher) TouchKeys(ctx context.Context, used map[string]time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onTouch != nil {
+		f.onTouch()
+	}
 	f.batches = append(f.batches, maps.Clone(used))
 	f.ctxErr = append(f.ctxErr, ctx.Err())
 	if _, ok := ctx.Deadline(); !ok {
@@ -191,4 +195,101 @@ func TestStartFlushesEachIntervalAndOnStop(t *testing.T) {
 			t.Errorf("final flush context err = %v, want live", f.ctxErr[1])
 		}
 	})
+}
+
+func TestStartFlushesWhenContextEndsBeforeStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeToucher{}
+		r, _ := newRecorder(t, f, Options{Interval: time.Hour})
+		ctx, cancel := context.WithCancel(t.Context())
+		stop := r.Start(ctx)
+
+		r.Used("a", t0)
+		// the signal context ends long before stop runs after the drain
+		cancel()
+		synctest.Wait()
+		got := f.calls()
+		if len(got) != 1 || !got[0]["a"].Equal(t0) {
+			t.Fatalf("batches = %v, want a flush as soon as ctx ends", got)
+		}
+		if f.ctxErr[0] != nil || f.noDL {
+			t.Errorf("flush on ctx end: err = %v, no deadline = %v; want live and bounded", f.ctxErr[0], f.noDL)
+		}
+
+		r.Used("b", t0)
+		stop()
+		got = f.calls()
+		if len(got) != 2 || len(got[1]) != 1 || !got[1]["b"].Equal(t0) {
+			t.Fatalf("batches = %v, want stop to flush only the use made during the drain", got)
+		}
+	})
+}
+
+func TestFinalFlushWarnsWhenDatabaseNotOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		r := New(func() Toucher { return nil }, log, Options{Interval: time.Hour})
+		stop := r.Start(t.Context())
+
+		r.Used("a", t0)
+		r.Flush(t.Context())
+		if strings.Contains(buf.String(), "level=WARN") {
+			t.Errorf("log = %q, want a routine skip below Warn", buf.String())
+		}
+		stop()
+		if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "keys=1") {
+			t.Errorf("log = %q, want a Warn counting the uses lost at shutdown", buf.String())
+		}
+	})
+}
+
+func TestFailedBatchSwappedBackWhenNothingNewer(t *testing.T) {
+	f := &fakeToucher{err: errors.New("down")}
+	r, _ := newRecorder(t, f, Options{})
+	r.Used("a", t0)
+	r.Used("b", t0)
+	r.Flush(t.Context())
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	want := map[string]time.Time{"a": t0, "b": t0}
+	if !maps.EqualFunc(r.pending, want, time.Time.Equal) {
+		t.Errorf("pending = %v, want the failed batch %v", r.pending, want)
+	}
+}
+
+func TestRequeueMergesInChunksKeepingNewerAndCap(t *testing.T) {
+	old := requeueChunk
+	requeueChunk = 2
+	t.Cleanup(func() { requeueChunk = old })
+
+	f := &fakeToucher{err: errors.New("down")}
+	r, _ := newRecorder(t, f, Options{MaxPending: 5})
+	for _, id := range []string{"a", "b", "c", "d"} {
+		r.Used(id, t0)
+	}
+	f.onTouch = func() {
+		r.Used("a", t0.Add(time.Minute))
+		r.Used("e", t0)
+		r.Used("f", t0)
+	}
+	r.Flush(t.Context())
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pending) != 5 {
+		t.Fatalf("pending = %v, want MaxPending 5 keys", r.pending)
+	}
+	if !r.pending["a"].Equal(t0.Add(time.Minute)) {
+		t.Errorf("a = %v, want the newer use kept over the failed batch", r.pending["a"])
+	}
+	for _, id := range []string{"e", "f"} {
+		if _, ok := r.pending[id]; !ok {
+			t.Errorf("use of %s made during the failed flush lost", id)
+		}
+	}
+	if r.dropped != 1 {
+		t.Errorf("dropped = %d, want 1 key over the cap", r.dropped)
+	}
 }

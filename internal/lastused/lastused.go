@@ -86,19 +86,31 @@ func (r *Recorder) merge(id string, at time.Time) {
 	}
 }
 
+// requeueChunk bounds keys merged per hold of r.mu so Used is not stalled.
+var requeueChunk = 1000
+
 // Flush writes the pending uses. A failed batch is put back for the next
 // flush, as far as MaxPending allows.
 func (r *Recorder) Flush(ctx context.Context) {
+	r.flush(ctx, false)
+}
+
+func (r *Recorder) flush(ctx context.Context, final bool) {
+	// fetched before r.mu, which every authenticated request needs
+	t := r.toucher()
 	r.mu.Lock()
 	batch, dropped := r.pending, r.dropped
 	if len(batch) == 0 && dropped == 0 {
 		r.mu.Unlock()
 		return
 	}
-	t := r.toucher()
 	if t == nil {
 		r.mu.Unlock()
-		r.log.Debug("key last-used flush skipped: database not open", "pending", len(batch))
+		if final && len(batch) > 0 {
+			r.log.Warn("key last-used updates lost at shutdown: database not open", "keys", len(batch))
+		} else {
+			r.log.Debug("key last-used flush skipped: database not open", "pending", len(batch))
+		}
 		return
 	}
 	r.pending, r.dropped = map[string]time.Time{}, 0
@@ -114,15 +126,30 @@ func (r *Recorder) Flush(ctx context.Context) {
 	defer cancel()
 	if err := t.TouchKeys(ctx, batch); err != nil {
 		r.log.Warn("key last-used flush failed; retrying next flush", "err", err, "keys", len(batch))
-		r.mu.Lock()
-		for id, at := range batch {
-			r.merge(id, at)
-		}
-		r.mu.Unlock()
+		r.requeue(batch)
 	}
 }
 
-// Start flushes every Interval until the returned stop is called; stop then
+// requeue merges a failed batch back into pending, keeping newer uses and
+// the MaxPending cap.
+func (r *Recorder) requeue(batch map[string]time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pending) == 0 {
+		r.pending = batch
+		return
+	}
+	n := 0
+	for id, at := range batch {
+		r.merge(id, at)
+		if n++; n%requeueChunk == 0 {
+			r.mu.Unlock()
+			r.mu.Lock()
+		}
+	}
+}
+
+// Start flushes every Interval and once when ctx is done; the returned stop
 // flushes once more, so uses up to shutdown are kept, and waits for it. The
 // caller stops it before closing the store.
 func (r *Recorder) Start(ctx context.Context) (stop func()) {
@@ -135,6 +162,8 @@ func (r *Recorder) Start(ctx context.Context) (stop func()) {
 		for {
 			select {
 			case <-ctx.Done():
+				// write uses from before shutdown now rather than after the drain
+				r.Flush(context.WithoutCancel(ctx))
 				return
 			case <-t.C:
 				r.Flush(ctx)
@@ -145,6 +174,6 @@ func (r *Recorder) Start(ctx context.Context) (stop func()) {
 		cancel()
 		<-done
 		// the parent context is cancelled by shutdown, but the last batch must still land
-		r.Flush(context.WithoutCancel(ctx))
+		r.flush(context.WithoutCancel(ctx), true)
 	}
 }

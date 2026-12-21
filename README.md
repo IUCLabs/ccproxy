@@ -40,8 +40,10 @@ an outage the Service keeps routing to it and cached keys keep working through
 the stale grace.
 On SIGINT or SIGTERM the server stops accepting connections and
 waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
-finish. A second signal ends it at once. In Kubernetes, set
-`terminationGracePeriodSeconds` a little above `DRAIN_TIMEOUT`.
+finish, then writes the last batch of key last-used times, waiting up to 10
+seconds. A second signal ends it at once. In Kubernetes, set
+`terminationGracePeriodSeconds` to cover `DRAIN_TIMEOUT` plus that final
+write, for example `DRAIN_TIMEOUT` plus 15 seconds.
 
 ccproxy waits up to 10 minutes for the upstream's response headers, the same
 as Claude Code's default `API_TIMEOUT_MS`, which bounds each request attempt's
@@ -112,11 +114,11 @@ again, so a hanging database does not hold every request for the 2-second
 lookup timeout.
 
 Each accepted request, cached or not, records when its key was last used in
-memory; every minute, and once more on shutdown, each replica writes the latest
-time per key to the store's `last_used_at` in one statement, so requests never
-wait on the database. A failed write is retried on the next flush. Each replica
-holds at most 100,000 keys between flushes; uses of further keys are dropped and
-logged.
+memory; every minute, when a shutdown signal arrives and once more after the
+drain, each replica writes the latest time per key to the store's
+`last_used_at` in one statement, so requests never wait on the database. A
+failed write is retried on the next flush. Each replica holds at most 100,000
+keys between flushes; uses of further keys are dropped and logged.
 
 ### Vault
 
