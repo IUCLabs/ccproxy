@@ -59,6 +59,7 @@ body; only the shutdown drain can end a stream early.
 | `VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Service-account JWT, re-read at each login; point it at a projected token if the role checks the audience |
 | `VAULT_KV_MOUNT` | `kv` | KV v2 mount |
 | `VAULT_SUBSCRIPTIONS_PATH` | `service/ccproxy/subscriptions` | KV path holding one secret per subscription, field `oauth_token` |
+| `VAULT_DB_CREDENTIALS_PATH` | unset | Optional KV path of the Postgres credentials, fields `username` and `password`; must not be under `VAULT_SUBSCRIPTIONS_PATH`. Not used yet |
 | `VAULT_CACHE_TTL` | `5m` | How long a secret read from Vault is reused |
 | `VAULT_REQUEST_TIMEOUT` | `10s` | Longest wait for one Vault login or secret read, retries included |
 

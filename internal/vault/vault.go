@@ -1,6 +1,6 @@
-// Package vault reads subscription setup-tokens from Vault (or OpenBao) with
-// Kubernetes auth. Subscription names may be email addresses, so they never appear in errors or
-// logs.
+// Package vault reads subscription setup-tokens and database credentials from
+// Vault (or OpenBao) with Kubernetes auth. Subscription names may be email
+// addresses, so they never appear in errors or logs.
 package vault
 
 import (
@@ -33,12 +33,16 @@ var (
 	ErrLoginRejected = errors.New("vault: login rejected")
 	// ErrUnavailable reports a transport error, a timeout, 429 or 5xx.
 	ErrUnavailable = errors.New("vault: unavailable")
+	// ErrNotConfigured reports a read of an optional secret whose path is not set.
+	ErrNotConfigured = errors.New("vault: secret path not configured")
 
 	errNotReady = errors.New("vault: not logged in yet")
 )
 
 const (
 	oauthTokenField = "oauth_token"
+	usernameField   = "username"
+	passwordField   = "password"
 	// staleGrace is how long past its TTL a cached secret is served while Vault is unavailable.
 	staleGrace = time.Hour
 	// staleWait is how long a caller holding a stale copy waits for its refresh before serving the copy.
@@ -131,6 +135,16 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 		*f.p = strings.Trim(*f.p, "/")
 		if !validPath(*f.p) {
 			return nil, fmt.Errorf("vault: invalid %s %q", f.name, *f.p)
+		}
+	}
+	if cfg.DBCredentialsPath != "" {
+		cfg.DBCredentialsPath = strings.Trim(cfg.DBCredentialsPath, "/")
+		if !validPath(cfg.DBCredentialsPath) {
+			return nil, fmt.Errorf("vault: invalid VAULT_DB_CREDENTIALS_PATH %q", cfg.DBCredentialsPath)
+		}
+		// a path under the subscriptions path would share a cache entry with a subscription
+		if strings.HasPrefix(cfg.DBCredentialsPath+"/", cfg.SubscriptionsPath+"/") {
+			return nil, errors.New("vault: VAULT_DB_CREDENTIALS_PATH must not be under VAULT_SUBSCRIPTIONS_PATH")
 		}
 	}
 	// the client would dial VAULT_AGENT_ADDR instead of VAULT_ADDR, skipping the scheme check
@@ -226,6 +240,52 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 		return "", fmt.Errorf("setup-token: %w", err)
 	}
 	return v[0], nil
+}
+
+// Credentials are a database username and password. The password sits behind
+// an unexported pointer, so reflection (fmt, encoding/json, slog) never prints it.
+type Credentials struct {
+	Username string
+	password *string
+}
+
+// Password returns the password.
+func (c Credentials) Password() string {
+	if c.password == nil {
+		return ""
+	}
+	return *c.password
+}
+
+// LogValue logs the username and whether a password is set, never the password.
+func (c Credentials) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("username", c.Username), slog.Bool("password_set", c.Password() != ""))
+}
+
+// String keeps the password out of fmt output.
+func (c Credentials) String() string {
+	return fmt.Sprintf("{username:%s password:[redacted]}", c.Username)
+}
+
+// GoString keeps the password out of %#v output.
+func (c Credentials) GoString() string {
+	return c.String()
+}
+
+// DBCredentials reads fields username and password from
+// <kv mount>/data/<db credentials path>, cached like setup-tokens, so a
+// rotated password is served until the cache TTL expires. It returns
+// ErrNotConfigured when VAULT_DB_CREDENTIALS_PATH is unset.
+func (c *Client) DBCredentials(ctx context.Context) (Credentials, error) {
+	if c.cfg.DBCredentialsPath == "" {
+		return Credentials{}, fmt.Errorf("db credentials: %w", ErrNotConfigured)
+	}
+	v, err := c.cached(ctx, c.cfg.KVMount+"/data/"+c.cfg.DBCredentialsPath, usernameField, passwordField)
+	if err != nil {
+		return Credentials{}, fmt.Errorf("db credentials: %w", err)
+	}
+	password := v[1]
+	return Credentials{Username: v[0], password: &password}, nil
 }
 
 // subscriptionPath is unescaped: the client escapes the URL path, and the

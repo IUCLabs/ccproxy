@@ -42,6 +42,8 @@ type Vault struct {
 	KVMount   string
 	// SubscriptionsPath is the KV path under which each subscription's setup-token lives.
 	SubscriptionsPath string
+	// DBCredentialsPath is the optional KV path of the Postgres username and password.
+	DBCredentialsPath string
 	CacheTTL          time.Duration
 	// RequestTimeout bounds each login and each secret read, retries included.
 	RequestTimeout time.Duration
@@ -63,6 +65,7 @@ func Load() (Config, error) {
 			TokenPath:         getenv("VAULT_K8S_TOKEN_PATH", DefaultVaultK8sTokenPath),
 			KVMount:           getenv("VAULT_KV_MOUNT", DefaultVaultKVMount),
 			SubscriptionsPath: getenv("VAULT_SUBSCRIPTIONS_PATH", DefaultVaultSubscriptionsPath),
+			DBCredentialsPath: os.Getenv("VAULT_DB_CREDENTIALS_PATH"),
 			CacheTTL:          DefaultVaultCacheTTL,
 			RequestTimeout:    DefaultVaultRequestTimeout,
 		},
