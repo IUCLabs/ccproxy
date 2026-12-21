@@ -169,14 +169,29 @@ func (s *Store) ListRoles(ctx context.Context) ([]Role, error) {
 	return out, mapErr(rows.Err())
 }
 
-// DeleteRole removes a role together with every key issued under it.
+// DeleteRole removes a role together with every key issued under it. The
+// role row is locked first, which holds off new keys for it, then its keys in
+// id order, as RevokeKeys locks them, before the cascading delete.
 func (s *Store) DeleteRole(ctx context.Context, name string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM roles WHERE name = $1`, name)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var found string
+	if err := tx.QueryRow(ctx, `SELECT name FROM roles WHERE name = $1 FOR UPDATE`, name).Scan(&found); err != nil {
+		return mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT id FROM keys WHERE role = $1 ORDER BY id FOR UPDATE`, name); err != nil {
+		return mapErr(err)
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM roles WHERE name = $1`, name)
 	if err != nil {
 		return mapErr(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return mapErr(tx.Commit(ctx))
 }
