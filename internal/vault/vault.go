@@ -438,16 +438,19 @@ func (c *Client) relogin(ctx context.Context, stale string, kind loginKind) (str
 		c.mu.Unlock()
 		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
 		defer cancel()
-		tok, err := c.doLogin(lctx)
+		fresh, err := c.doLogin(lctx)
 		if limited && err != nil {
 			c.mu.Lock()
-			c.deniedReloginErr = nil
-			if errors.Is(err, ErrUnavailable) {
-				c.deniedReloginErr = err
+			// a login that replaced tok meanwhile already reset deniedReloginErr
+			if c.token == tok {
+				c.deniedReloginErr = nil
+				if errors.Is(err, ErrUnavailable) {
+					c.deniedReloginErr = err
+				}
 			}
 			c.mu.Unlock()
 		}
-		return tok, err
+		return fresh, err
 	})
 	select {
 	case <-ctx.Done():

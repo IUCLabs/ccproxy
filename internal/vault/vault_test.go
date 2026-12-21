@@ -1194,11 +1194,12 @@ func TestForcedLoginIsNotRateLimitedByDeniedRelogin(t *testing.T) {
 	if _, err := c.Token(t.Context(), testName); err != nil {
 		t.Fatal(err)
 	}
+	waitIdle(t, c)
 	c.mu.Lock()
 	tok := c.token
 	c.mu.Unlock()
 
-	// park the next 403 re-login inside its flight, past the rate-limit check's clock read
+	// park the next 403 re-login's flight at its first clock read, in tokenValid with c.mu held
 	var gate sync.Once
 	entered, release := make(chan struct{}), make(chan struct{})
 	c.now = func() time.Time {
@@ -1216,8 +1217,13 @@ func TestForcedLoginIsNotRateLimitedByDeniedRelogin(t *testing.T) {
 		t.Fatal("denied re-login never read the clock")
 	}
 	forced := make(chan error, 1)
-	go func() { _, err := c.relogin(t.Context(), "", loginForced); forced <- err }()
-	time.Sleep(50 * time.Millisecond)
+	fctx := &doneSignal{Context: t.Context(), called: make(chan struct{})}
+	go func() { _, err := c.relogin(fctx, "", loginForced); forced <- err }()
+	select {
+	case <-fctx.called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forced login never registered its flight")
+	}
 	close(release)
 
 	for name, ch := range map[string]chan error{"denied": denied, "forced": forced} {
@@ -1235,6 +1241,81 @@ func TestForcedLoginIsNotRateLimitedByDeniedRelogin(t *testing.T) {
 	}
 	if logins, _ := f.counts(); logins != 3 {
 		t.Errorf("logins = %d, want 3: first, 403 re-login, forced", logins)
+	}
+}
+
+// doneSignal closes called on the first Done call; relogin first calls Done
+// once its flight is registered.
+type doneSignal struct {
+	context.Context
+	once   sync.Once
+	called chan struct{}
+}
+
+func (d *doneSignal) Done() <-chan struct{} {
+	d.once.Do(func() { close(d.called) })
+	return d.Context.Done()
+}
+
+func TestUnavailableDeniedReloginDoesNotOutliveNewerLogin(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	var park atomic.Bool
+	arrived, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && park.CompareAndSwap(true, false) {
+			close(arrived)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"errors": []string{"unavailable"}})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	c, _ := newClient(t, testConfig(t, srv.URL), nil)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	tok := c.token
+	c.mu.Unlock()
+
+	park.Store(true)
+	denied := make(chan error, 1)
+	go func() { _, err := c.relogin(t.Context(), tok, loginDenied); denied <- err }()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("403 re-login never reached Vault")
+	}
+	if _, err := c.relogin(t.Context(), "", loginForced); err != nil {
+		t.Fatalf("forced login = %v, want a fresh login", err)
+	}
+	close(release)
+	select {
+	case err := <-denied:
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("403 re-login = %v, want ErrUnavailable", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("403 re-login did not return within 5s")
+	}
+	c.mu.Lock()
+	stale := c.deniedReloginErr
+	c.mu.Unlock()
+	if stale != nil {
+		t.Errorf("deniedReloginErr = %v, want nil after a newer login", stale)
+	}
+
+	f.set(func(f *fakeVault) { f.tokens = map[string]bool{} })
+	if _, err := c.Token(t.Context(), "b@example.com"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("403 on the newer token within minReloginAge = %v, want ErrDenied", err)
 	}
 }
 
