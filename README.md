@@ -65,14 +65,17 @@ body; only the shutdown drain can end a stream early.
 ### Vault
 
 ccproxy logs in with its service-account JWT and logs in again at two thirds of
-the token's lease, or after a 403 if its token is more than 30 seconds old. A
-subscription's setup-token is read from
+the token's lease, or after a 403, at most once every 30 seconds. A denied or
+rejected login is not retried by requests for 30 seconds. A subscription's
+setup-token is read from
 `<VAULT_KV_MOUNT>/data/<VAULT_SUBSCRIPTIONS_PATH>/<name>`, with the name
 escaped in the URL, and cached for `VAULT_CACHE_TTL`.
 
 While Vault is unreachable, slow (past `VAULT_REQUEST_TIMEOUT`), rate-limiting
 or answering 5xx, including during login, a cached secret is served for up to
-an hour past its TTL. After a failed refresh ccproxy waits 30 seconds before
+an hour past its TTL. A request holding a cached copy waits at most a second
+for a refresh before the copy is served; the refresh carries on in the
+background. After a failed refresh ccproxy waits 30 seconds before
 asking Vault again and serves the cached copy meanwhile, logging one warning
 per attempt. A deleted secret or a denied read is never served from cache; a
 denial is remembered for 30 seconds. Subscription names never appear in logs or

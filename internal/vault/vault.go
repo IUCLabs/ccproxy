@@ -27,8 +27,10 @@ var (
 	ErrNotFound = errors.New("vault: secret not found")
 	// ErrMissingField reports a secret without the expected non-empty string field.
 	ErrMissingField = errors.New("vault: secret field missing or empty")
-	// ErrDenied reports a 403 that a fresh login did not fix, or a rejected login.
+	// ErrDenied reports a 403 that a fresh login did not fix, or a login refused with 400, 401 or 403.
 	ErrDenied = errors.New("vault: permission denied")
+	// ErrLoginRejected reports a login refused with another 4xx, such as a wrong auth mount.
+	ErrLoginRejected = errors.New("vault: login rejected")
 	// ErrUnavailable reports a transport error, a timeout, 429 or 5xx.
 	ErrUnavailable = errors.New("vault: unavailable")
 
@@ -39,6 +41,8 @@ const (
 	oauthTokenField = "oauth_token"
 	// staleGrace is how long past its TTL a cached secret is served while Vault is unavailable.
 	staleGrace = time.Hour
+	// staleWait is how long a caller holding a stale copy waits for its refresh before serving the copy.
+	staleWait = time.Second
 	// unavailableBackoff is how long after a failed refresh the stale copy is served without asking Vault again.
 	unavailableBackoff = 30 * time.Second
 	// deniedTTL is how long a denied read or a rejected login is remembered.
@@ -59,8 +63,7 @@ type Client struct {
 	log   *slog.Logger
 	now   func() time.Time
 
-	flight singleflight.Group
-	bg     sync.WaitGroup
+	logins singleflight.Group
 
 	mu        sync.Mutex
 	token     string
@@ -68,7 +71,8 @@ type Client struct {
 	expiresAt time.Time
 	ready     bool
 	cache     map[string]entry
-	// loginErr is the last rejected login, remembered until loginErrAt+deniedTTL.
+	reads     map[string]*readFlight
+	// loginErr is the last denied or rejected login, remembered until loginErrAt+deniedTTL.
 	loginErr   error
 	loginErrAt time.Time
 	// deniedReloginAt is when a 403 last triggered a re-login.
@@ -82,6 +86,15 @@ type entry struct {
 	// failedAt is when the last refresh failed as unavailable, or when the denial was recorded.
 	failedAt time.Time
 	err      error
+}
+
+// readFlight is the one refresh of a path in progress. done closes when it
+// ends; staleOK closes staleWait after it starts, unless it ended first.
+type readFlight struct {
+	done    chan struct{}
+	staleOK chan struct{}
+	values  []string
+	err     error
 }
 
 // New builds a client from cfg and the standard VAULT_* client environment
@@ -147,7 +160,7 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}}, nil
+	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}, reads: map[string]*readFlight{}}, nil
 }
 
 func validPath(p string) bool {
@@ -178,7 +191,7 @@ func (c *Client) Run(ctx context.Context) {
 	backoff := time.Second
 	for {
 		wait := backoff
-		if _, err := c.relogin(ctx, "", true); err != nil {
+		if _, err := c.relogin(ctx, "", loginForced); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -219,59 +232,69 @@ func (c *Client) subscriptionPath(name string) string {
 	return c.cfg.KVMount + "/data/" + c.cfg.SubscriptionsPath + "/" + name
 }
 
+// cached serves a fresh copy, else waits for the path's single refresh. A
+// caller holding a servable stale copy waits at most until staleWait after the
+// refresh started; within unavailableBackoff of a failed refresh it does not
+// start one.
 func (c *Client) cached(ctx context.Context, path string, fields ...string) ([]string, error) {
 	now := c.now()
 	c.mu.Lock()
 	e, ok := c.cache[path]
-	c.mu.Unlock()
+	var stale []string
 	if ok {
 		switch {
 		case e.err != nil:
 			if now.Sub(e.failedAt) < deniedTTL {
+				c.mu.Unlock()
 				return nil, e.err
 			}
-		case now.Sub(e.fetched) < c.cfg.CacheTTL:
+		case now.Sub(e.fetched) < c.cfg.CacheTTL,
+			c.servable(e, now) && !e.failedAt.IsZero() && now.Sub(e.failedAt) < unavailableBackoff:
+			c.mu.Unlock()
 			return e.values, nil
-		case !e.failedAt.IsZero() && c.servable(e, now):
-			if now.Sub(e.failedAt) >= unavailableBackoff {
-				c.bg.Add(1)
-				ch := c.refreshFlight(ctx, path, fields)
-				go func() { <-ch; c.bg.Done() }()
-			}
-			return e.values, nil
+		case c.servable(e, now):
+			stale = e.values
 		}
 	}
+	fl := c.reads[path]
+	if fl == nil {
+		fl = &readFlight{done: make(chan struct{}), staleOK: make(chan struct{})}
+		c.reads[path] = fl
+		go c.refresh(context.WithoutCancel(ctx), path, fields, fl)
+	}
+	c.mu.Unlock()
 
-	ch := c.refreshFlight(ctx, path, fields)
+	var staleOK <-chan struct{}
+	if stale != nil {
+		staleOK = fl.staleOK
+	}
 	select {
+	case <-fl.done:
+		return fl.values, fl.err
+	case <-staleOK:
+		select {
+		case <-fl.done:
+			return fl.values, fl.err
+		default:
+			return stale, nil
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		return res.Val.([]string), nil
 	}
-}
-
-// refreshFlight runs at most one refresh per path, bounded by RequestTimeout
-// and not by the caller's ctx.
-func (c *Client) refreshFlight(ctx context.Context, path string, fields []string) <-chan singleflight.Result {
-	return c.flight.DoChan(path, func() (any, error) {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
-		defer cancel()
-		return c.refresh(rctx, path, fields)
-	})
 }
 
 func (c *Client) servable(e entry, now time.Time) bool {
 	return e.err == nil && now.Sub(e.fetched) < c.cfg.CacheTTL+staleGrace
 }
 
-// refresh reads path and updates its cache entry. It runs once per flight, so
-// the stale warning is logged at most once per back-off window.
-func (c *Client) refresh(ctx context.Context, path string, fields []string) ([]string, error) {
+// refresh reads path, updates its cache entry and ends fl, bounded by
+// RequestTimeout. It runs once per flight, so the stale warning is logged at
+// most once per back-off window.
+func (c *Client) refresh(ctx context.Context, path string, fields []string, fl *readFlight) {
+	t := time.AfterFunc(staleWait, func() { close(fl.staleOK) })
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
 	values, err := c.readFields(ctx, path, fields)
+	cancel()
 	now := c.now()
 	c.mu.Lock()
 	e, ok := c.cache[path]
@@ -288,12 +311,17 @@ func (c *Client) refresh(ctx context.Context, path string, fields []string) ([]s
 	default:
 		delete(c.cache, path)
 	}
+	fl.values, fl.err = values, err
+	if stale {
+		fl.err = nil
+	}
+	delete(c.reads, path)
 	c.mu.Unlock()
+	t.Stop()
 	if stale {
 		c.log.Warn("serving cached vault secret after a failed refresh", "err", err, "retry_in", unavailableBackoff)
-		return values, nil
 	}
-	return values, err
+	close(fl.done)
 }
 
 func (c *Client) readFields(ctx context.Context, path string, fields []string) ([]string, error) {
@@ -319,8 +347,18 @@ func (c *Client) readFields(ctx context.Context, path string, fields []string) (
 	return out, nil
 }
 
-// read retries once when Vault answers 403: with a newer token if another
-// caller replaced it, else with a fresh login, at most one per minReloginAge.
+type loginKind int
+
+const (
+	loginNeeded loginKind = iota
+	// loginForced ignores a remembered rejected login; Run paces its own retries.
+	loginForced
+	// loginDenied follows a 403 and is rate-limited by minReloginAge.
+	loginDenied
+)
+
+// read retries once when Vault answers 403, with a newer token if another
+// caller replaced it, else with a fresh login.
 func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error) {
 	for attempt := 0; ; attempt++ {
 		used, err := c.ensureToken(ctx)
@@ -332,45 +370,36 @@ func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error
 			return secret, nil
 		}
 		err = classify(err)
-		if !errors.Is(err, ErrDenied) || attempt > 0 || !c.allowDeniedRelogin(used) {
+		if !errors.Is(err, ErrDenied) || attempt > 0 {
 			return nil, err
 		}
-		if _, err := c.relogin(ctx, used, false); err != nil {
+		if _, err := c.relogin(ctx, used, loginDenied); err != nil {
 			return nil, err
 		}
 	}
-}
-
-// allowDeniedRelogin reports whether a 403 on token used may be retried.
-func (c *Client) allowDeniedRelogin(used string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.token != used {
-		return true
-	}
-	now := c.now()
-	if !c.deniedReloginAt.IsZero() && now.Sub(c.deniedReloginAt) < minReloginAge {
-		return false
-	}
-	c.deniedReloginAt = now
-	return true
 }
 
 func (c *Client) ensureToken(ctx context.Context) (string, error) {
 	c.mu.Lock()
-	tok, exp := c.token, c.expiresAt
+	tok, valid := c.token, c.tokenValid()
 	c.mu.Unlock()
-	if tok != "" && (exp.IsZero() || c.now().Before(exp)) {
+	if valid {
 		return tok, nil
 	}
-	return c.relogin(ctx, tok, false)
+	return c.relogin(ctx, tok, loginNeeded)
 }
 
-// relogin logs in unless another caller already replaced the token stale.
-// An empty stale always logs in. Unless force is set, a login rejected within
-// deniedTTL is not retried; Run forces its logins and so paces the retries.
-func (c *Client) relogin(ctx context.Context, stale string, force bool) (string, error) {
-	if !force {
+// tokenValid needs c.mu.
+func (c *Client) tokenValid() bool {
+	return c.token != "" && (c.expiresAt.IsZero() || c.now().Before(c.expiresAt))
+}
+
+// relogin logs in once for all concurrent callers, unless another caller
+// already replaced the token stale; an empty stale always logs in. A login
+// rejected within deniedTTL is not retried unless forced. A 403 on a still
+// valid stale token logs in at most once per minReloginAge.
+func (c *Client) relogin(ctx context.Context, stale string, kind loginKind) (string, error) {
+	if kind != loginForced {
 		c.mu.Lock()
 		lerr, at := c.loginErr, c.loginErrAt
 		c.mu.Unlock()
@@ -378,13 +407,22 @@ func (c *Client) relogin(ctx context.Context, stale string, force bool) (string,
 			return "", lerr
 		}
 	}
-	ch := c.flight.DoChan("\x00login", func() (any, error) {
+	ch := c.logins.DoChan("\x00login", func() (any, error) {
 		c.mu.Lock()
 		tok := c.token
-		c.mu.Unlock()
 		if stale != "" && tok != "" && tok != stale {
+			c.mu.Unlock()
 			return tok, nil
 		}
+		if kind == loginDenied && c.tokenValid() {
+			now := c.now()
+			if !c.deniedReloginAt.IsZero() && now.Sub(c.deniedReloginAt) < minReloginAge {
+				c.mu.Unlock()
+				return "", ErrDenied
+			}
+			c.deniedReloginAt = now
+		}
+		c.mu.Unlock()
 		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
 		defer cancel()
 		return c.doLogin(lctx)
@@ -416,7 +454,7 @@ func (c *Client) doLogin(ctx context.Context) (string, error) {
 	})
 	if err != nil {
 		err = fmt.Errorf("vault login: %w", loginError(err))
-		if errors.Is(err, ErrDenied) {
+		if errors.Is(err, ErrDenied) || errors.Is(err, ErrLoginRejected) {
 			c.mu.Lock()
 			c.loginErr, c.loginErrAt = err, c.now()
 			c.mu.Unlock()
@@ -474,16 +512,19 @@ func classify(err error) error {
 }
 
 // loginError keeps Vault's error messages, which name the failed check (role,
-// audience, service account) but never echo the JWT. Any other answer is a
-// rejected login.
+// audience, service account) but never echo the JWT.
 func loginError(err error) error {
 	var re *vaultapi.ResponseError
 	if !errors.As(err, &re) {
 		return classify(err)
 	}
 	msg := fmt.Sprintf("HTTP %d: %s", re.StatusCode, strings.Join(re.Errors, "; "))
-	if re.StatusCode == http.StatusTooManyRequests || re.StatusCode >= 500 {
+	switch {
+	case re.StatusCode == http.StatusTooManyRequests || re.StatusCode >= 500:
 		return fmt.Errorf("%w: %s", ErrUnavailable, msg)
+	case re.StatusCode == http.StatusBadRequest || re.StatusCode == http.StatusUnauthorized || re.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("%w: %s", ErrDenied, msg)
+	default:
+		return fmt.Errorf("%w: %s", ErrLoginRejected, msg)
 	}
-	return fmt.Errorf("%w: %s", ErrDenied, msg)
 }

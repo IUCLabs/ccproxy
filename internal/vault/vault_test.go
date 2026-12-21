@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ type fakeVault struct {
 	requestURI []string
 	// loginStatus is the status of a failed login; 0 means 500
 	loginStatus int
+	badRoutes   int
 }
 
 func newFakeVault(t *testing.T) (*fakeVault, *httptest.Server) {
@@ -89,7 +91,9 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeVault) serveLogin(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/v1/auth/kubernetes/example/login" {
-		f.t.Errorf("login path = %q", r.URL.Path)
+		f.badRoutes++
+		writeJSON(w, http.StatusNotFound, map[string]any{"errors": []string{"no handler for route"}})
+		return
 	}
 	if h := r.Header.Get("X-Vault-Token"); h != "" {
 		f.t.Errorf("login sent a token %q", h)
@@ -680,7 +684,7 @@ func TestStaleServedWithoutRereadDuringBackoff(t *testing.T) {
 	if _, err := c.Token(t.Context(), testName); err != nil {
 		t.Fatal(err)
 	}
-	c.bg.Wait()
+	waitIdle(t, c)
 	if _, reads := f.counts(); reads != 3 {
 		t.Errorf("reads after the back-off = %d, want 3", reads)
 	}
@@ -689,7 +693,7 @@ func TestStaleServedWithoutRereadDuringBackoff(t *testing.T) {
 	if _, err := c.Token(t.Context(), testName); err != nil {
 		t.Fatal(err)
 	}
-	c.bg.Wait()
+	waitIdle(t, c)
 	if _, reads := f.counts(); reads != 4 {
 		t.Errorf("reads after recovery = %d, want 4", reads)
 	}
@@ -915,14 +919,204 @@ func TestStaleServedAtOnceWhileRefreshHangs(t *testing.T) {
 			t.Errorf("Token() = %v, want the cached token", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("Token() waited on a hung refresh despite a servable cached copy")
 		close(release)
-		<-done
-		return
+		t.Fatalf("Token() waited on a hung refresh despite a servable cached copy (then %v)", <-done)
 	}
 	close(release)
-	c.bg.Wait()
+	waitIdle(t, c)
 	if _, reads := f.counts(); reads != 2 {
 		t.Errorf("reads = %d, want 2 reaching the fake", reads)
 	}
+}
+
+// gatedVault fronts f; while hang is set, KV reads wait for release and then reach f.
+func gatedVault(t *testing.T, f *fakeVault) (url string, hang *atomic.Bool, release func()) {
+	t.Helper()
+	hang = new(atomic.Bool)
+	ch := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(ch) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hang.Load() && r.Method == http.MethodGet {
+			select {
+			case <-ch:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(release)
+	return srv.URL, hang, release
+}
+
+func TestConcurrentRevocationOnTwoPathsSharesOneLogin(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	var armed atomic.Bool
+	var both sync.WaitGroup
+	both.Add(2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if armed.Load() && r.Method == http.MethodGet && r.Header.Get("X-Vault-Token") == "hvs.token-1" {
+			// both 403s are answered together, then the second lands while the first re-login runs
+			both.Done()
+			both.Wait()
+			if strings.HasSuffix(r.URL.Path, "/b@example.com") {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		if armed.Load() && r.Method != http.MethodGet {
+			time.Sleep(300 * time.Millisecond)
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	c, clk := newClient(t, testConfig(t, srv.URL), nil)
+	names := []string{"a@example.com", "b@example.com"}
+	for _, n := range names {
+		f.put(n, map[string]any{"oauth_token": setupTok})
+	}
+	if _, err := c.Token(t.Context(), names[0]); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(time.Hour)
+	f.set(func(f *fakeVault) { f.tokens = map[string]bool{} })
+	armed.Store(true)
+	errs := make(chan error, len(names))
+	for _, n := range names {
+		go func() { _, err := c.Token(t.Context(), n); errs <- err }()
+	}
+	for range names {
+		if err := <-errs; err != nil {
+			t.Errorf("Token() = %v, want both readers served after one re-login", err)
+		}
+	}
+	if logins, _ := f.counts(); logins != 2 {
+		t.Errorf("logins = %d, want 2: the first, then one shared re-login", logins)
+	}
+}
+
+func TestHungRefreshParksNoGoroutinePerRequest(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	url, hang, release := gatedVault(t, f)
+	cfg := testConfig(t, url)
+	cfg.RequestTimeout = time.Minute
+	c, clk := newClient(t, cfg, nil)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(6 * time.Minute)
+	f.set(func(f *fakeVault) { f.kvStatus = http.StatusServiceUnavailable })
+	if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
+		t.Fatalf("Token() = %q, %v; want the cached token", got, err)
+	}
+
+	hang.Store(true)
+	clk.advance(unavailableBackoff)
+	before := runtime.NumGoroutine()
+	for range 50 {
+		if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
+			t.Fatalf("Token() = %q, %v; want the cached token", got, err)
+		}
+	}
+	if n := runtime.NumGoroutine() - before; n > 10 {
+		t.Errorf("%d goroutines left behind by 50 requests during one hung refresh", n)
+	}
+	release()
+	waitFor(t, func() bool { _, reads := f.counts(); return reads >= 3 })
+	time.Sleep(50 * time.Millisecond)
+	if _, reads := f.counts(); reads != 3 {
+		t.Errorf("reads = %d, want 3: one refresh for the hung window", reads)
+	}
+}
+
+func TestFirstHangServesStaleWithinBound(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	url, hang, release := gatedVault(t, f)
+	cfg := testConfig(t, url)
+	cfg.RequestTimeout = time.Minute
+	c, clk := newClient(t, cfg, nil)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	// past the TTL after a healthy period: no refresh has failed yet
+	clk.advance(6 * time.Minute)
+	hang.Store(true)
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		got, err := c.Token(t.Context(), testName)
+		if err == nil && got != setupTok {
+			err = fmt.Errorf("got %q", got)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Token() = %v, want the cached token", err)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("Token() took %v", d)
+		}
+	case <-time.After(5 * time.Second):
+		release()
+		err := <-done
+		t.Fatalf("Token() waited on a hung refresh despite a servable cached copy (then %v)", err)
+	}
+
+	f.set(func(f *fakeVault) { delete(f.secrets, kvPrefix+testName) })
+	release()
+	waitIdle(t, c)
+	if _, err := c.Token(t.Context(), testName); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound once the refresh found the secret deleted", err)
+	}
+}
+
+func TestLoginRejectedIsNotDenied(t *testing.T) {
+	f, c, clk := setup(t)
+	c.cfg.K8sMount = "kubernetes/wrong"
+	badRoutes := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.badRoutes }
+	for _, name := range []string{testName, "other@example.com", "third@example.com"} {
+		_, err := c.Token(t.Context(), name)
+		if !errors.Is(err, ErrLoginRejected) || errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "HTTP 404") {
+			t.Fatalf("err = %v, want ErrLoginRejected keeping the status", err)
+		}
+		assertNoLeak(t, err.Error())
+	}
+	if n := badRoutes(); n != 1 {
+		t.Errorf("login attempts = %d, want 1 within deniedTTL", n)
+	}
+	clk.advance(deniedTTL)
+	if _, err := c.Token(t.Context(), testName); !errors.Is(err, ErrLoginRejected) {
+		t.Fatalf("err = %v, want ErrLoginRejected", err)
+	}
+	if n := badRoutes(); n != 2 {
+		t.Errorf("login attempts after deniedTTL = %d, want 2", n)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 10s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitIdle waits until no refresh is in flight.
+func waitIdle(t *testing.T, c *Client) {
+	t.Helper()
+	waitFor(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.reads) == 0 })
 }
