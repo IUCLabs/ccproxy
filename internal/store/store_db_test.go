@@ -587,23 +587,62 @@ func pgCode(err error) string {
 	return ""
 }
 
-func TestRevokeKeysLocksInIDOrder(t *testing.T) {
+// seedKeysReversed inserts n active keys for subject under role "agents" with
+// fixed ids, highest id first, so a table scan meets them in the reverse of id
+// order. It returns the ids in id order.
+func seedKeysReversed(t *testing.T, s *Store, subject string, n int) []string {
+	t.Helper()
+	ctx := context.Background()
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO keys (id, hash, role, subject, expires_at)
+SELECT ('00000000-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid,
+       sha256(convert_to('reversed' || g::text, 'UTF8')), 'agents', $1, now() + interval '1 hour'
+FROM generate_series($2::int, 1, -1) AS g`, subject, n)
+	if err != nil {
+		t.Fatalf("seed keys: %v", err)
+	}
+	ids := sortedKeyIDs(t, s)
+	rows, err := s.pool.Query(ctx, `SELECT id::text FROM keys ORDER BY ctid`)
+	if err != nil {
+		t.Fatalf("list ids by ctid: %v", err)
+	}
+	physical, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("list ids by ctid: %v", err)
+	}
+	if len(ids) != n || len(physical) != n {
+		t.Fatalf("seeded %d keys (%d by ctid), want %d", len(ids), len(physical), n)
+	}
+	for i := range ids {
+		if physical[i] != ids[n-1-i] {
+			t.Fatalf("physical order %v is not the reverse of id order %v", physical, ids)
+		}
+	}
+	return ids
+}
+
+// testLocksKeysInIDOrder checks that op locks every key in id order: with the
+// lowest id held, op waits with every higher id still free; with the highest
+// held, op waits holding every lower id. Keys are seeded in reverse physical
+// order so a locker that follows the table scan fails both cases. whileBlocked,
+// if set, runs while op waits; done checks op's result once it finishes.
+func testLocksKeysInIDOrder(t *testing.T, op func(ctx context.Context, s *Store) error, whileBlocked func(t *testing.T, s *Store), done func(t *testing.T, s *Store)) {
+	t.Helper()
 	for _, tc := range []struct {
-		name string
-		// held picks the key another transaction holds; probe the keys then
-		// locked NOWAIT while RevokeKeys waits.
-		held, probe func(ids []string) []string
+		name        string
+		held        func(ids []string) string
+		probe       func(ids []string) []string
 		probeLocked bool
 	}{
 		{
 			name:  "lowest held, higher ids untouched",
-			held:  func(ids []string) []string { return ids[:1] },
+			held:  func(ids []string) string { return ids[0] },
 			probe: func(ids []string) []string { return ids[1:] },
 		},
 		{
 			name:        "highest held, lower ids already locked",
-			held:        func(ids []string) []string { return ids[len(ids)-1:] },
-			probe:       func(ids []string) []string { return ids[:1] },
+			held:        func(ids []string) string { return ids[len(ids)-1] },
+			probe:       func(ids []string) []string { return ids[:len(ids)-1] },
 			probeLocked: true,
 		},
 	} {
@@ -611,45 +650,108 @@ func TestRevokeKeysLocksInIDOrder(t *testing.T) {
 			s := testStore(t)
 			ctx := context.Background()
 			seedRole(t, s, 0)
-			seedKeys(t, s, "order", "agents/default", 5)
-			ids := sortedKeyIDs(t, s)
+			ids := seedKeysReversed(t, s, "agents/default", 5)
 
-			holder, pid, err := lockKeys(t, s, false, tc.held(ids)...)
+			holder, pid, err := lockKeys(t, s, false, tc.held(ids))
 			if err != nil {
 				t.Fatalf("hold: %v", err)
 			}
-
-			type result struct {
-				n   int64
-				err error
-			}
-			done := make(chan result, 1)
-			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			errc := make(chan error, 1)
+			octx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			go func() {
-				n, err := s.RevokeKeys(rctx, KeyFilter{Subject: "agents/default"}, "bulk")
-				done <- result{n, err}
-			}()
+			go func() { errc <- op(octx, s) }()
 			waitBlockedBy(t, s, pid)
 
-			probe, _, err := lockKeys(t, s, true, tc.probe(ids)...)
-			switch {
-			case tc.probeLocked && pgCode(err) != "55P03":
-				t.Fatalf("NOWAIT on a lower id = %v; want lock_not_available, RevokeKeys holding it", err)
-			case !tc.probeLocked && err != nil:
-				t.Fatalf("NOWAIT on higher ids = %v; want them free while RevokeKeys waits on the lowest", err)
+			for _, id := range tc.probe(ids) {
+				probe, _, err := lockKeys(t, s, true, id)
+				switch {
+				case tc.probeLocked && pgCode(err) != "55P03":
+					t.Errorf("NOWAIT on lower id %s = %v; want lock_not_available, op holding it", id, err)
+				case !tc.probeLocked && err != nil:
+					t.Errorf("NOWAIT on higher id %s = %v; want it free while op waits on the lowest", id, err)
+				}
+				if err := probe.Rollback(ctx); err != nil {
+					t.Fatalf("rollback probe: %v", err)
+				}
 			}
-			if err := probe.Rollback(ctx); err != nil {
-				t.Fatalf("rollback probe: %v", err)
+			if whileBlocked != nil {
+				whileBlocked(t, s)
 			}
 			if err := holder.Rollback(ctx); err != nil {
 				t.Fatalf("rollback holder: %v", err)
 			}
-			if r := <-done; r.err != nil || r.n != int64(len(ids)) {
-				t.Fatalf("RevokeKeys = %d, %v; want %d", r.n, r.err, len(ids))
+			if err := <-errc; err != nil {
+				t.Fatalf("op: %v", err)
 			}
+			done(t, s)
 		})
 	}
+}
+
+func TestRevokeKeysLocksInIDOrder(t *testing.T) {
+	testLocksKeysInIDOrder(t,
+		func(ctx context.Context, s *Store) error {
+			n, err := s.RevokeKeys(ctx, KeyFilter{Subject: "agents/default"}, "bulk")
+			if err == nil && n != 5 {
+				err = fmt.Errorf("revoked %d keys, want 5", n)
+			}
+			return err
+		},
+		nil,
+		func(t *testing.T, s *Store) {
+			var n int
+			if err := s.pool.QueryRow(context.Background(), `SELECT count(*) FROM keys WHERE revoked_at IS NULL`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("active keys = %d, %v; want 0", n, err)
+			}
+		},
+	)
+}
+
+func TestPurgeKeysLocksInIDOrder(t *testing.T) {
+	testLocksKeysInIDOrder(t,
+		func(ctx context.Context, s *Store) error {
+			n, ran, err := s.PurgeKeys(ctx, time.Now().Add(2*time.Hour))
+			if err == nil && (!ran || n != 5) {
+				err = fmt.Errorf("purge = %d, ran %v; want 5 purged", n, ran)
+			}
+			return err
+		},
+		nil,
+		func(t *testing.T, s *Store) {
+			var n int
+			if err := s.pool.QueryRow(context.Background(), `SELECT count(*) FROM keys`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("keys left = %d, %v; want every key purged", n, err)
+			}
+		},
+	)
+}
+
+func TestDeleteRoleLocksRoleThenKeysInIDOrder(t *testing.T) {
+	testLocksKeysInIDOrder(t,
+		func(ctx context.Context, s *Store) error { return s.DeleteRole(ctx, "agents") },
+		func(t *testing.T, s *Store) {
+			ctx := context.Background()
+			tx, err := s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			_, err = tx.Exec(ctx, `SELECT name FROM roles WHERE name = $1 FOR KEY SHARE NOWAIT`, "agents")
+			if pgCode(err) != "55P03" {
+				t.Errorf("FOR KEY SHARE NOWAIT on the role = %v; want lock_not_available, DeleteRole holding it before its keys", err)
+			}
+		},
+		func(t *testing.T, s *Store) {
+			ctx := context.Background()
+			if _, err := s.GetRole(ctx, "agents"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("role after delete = %v, want ErrNotFound", err)
+			}
+			var n int
+			if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM keys`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("keys left = %d, %v; want the role's keys deleted", n, err)
+			}
+		},
+	)
 }
 
 // raceNoDeadlock runs revoke and other together rounds times, failing on any
