@@ -241,7 +241,7 @@ func TestServeRejectsDevConfigWithDB(t *testing.T) {
 
 func TestRunServeClosesOpenStoreOnShutdown(t *testing.T) {
 	s := &fakeStore{}
-	db := newDBOpener(func(context.Context) (dbStore, error) { return s, nil }, slog.New(slog.DiscardHandler))
+	db := newDBOpener(func(context.Context, bool) (dbStore, error) { return s, nil }, slog.New(slog.DiscardHandler))
 	ctx, cancel := context.WithCancel(t.Context())
 	err := runServe(ctx, nil, db, func(ctx context.Context) error {
 		for db.Ready() != nil {
@@ -264,7 +264,7 @@ func TestRunServeClosesOpenStoreOnShutdown(t *testing.T) {
 
 func TestRunServeStopsOpenerWhenServeFails(t *testing.T) {
 	var attempts atomic.Int32
-	db := newDBOpener(func(context.Context) (dbStore, error) {
+	db := newDBOpener(func(context.Context, bool) (dbStore, error) {
 		attempts.Add(1)
 		return nil, errors.New("connection refused")
 	}, slog.New(slog.DiscardHandler))

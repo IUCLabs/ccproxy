@@ -327,3 +327,44 @@ func TestCacheBounded(t *testing.T) {
 		t.Errorf("cache = %d entries, want expired entries swept and the new key cached", len(a.cache))
 	}
 }
+
+func TestOutageServesStaleWithoutLookupDuringBackOff(t *testing.T) {
+	a, s, c, _ := setup(t)
+	const other = Prefix + "other"
+	s.set(func(f *fakeStore) { f.keys[string(hashOf(other))] = f.keys[string(hashOf(goodKey))] })
+	wantPrincipal(t, a, goodKey)
+	wantPrincipal(t, a, other)
+	s.set(func(f *fakeStore) { f.err = errDown })
+	c.advance(DefaultPositiveTTL)
+	before := s.count()
+
+	wantPrincipal(t, a, goodKey)
+	if got := s.count() - before; got != 1 {
+		t.Fatalf("lookups = %d, want 1 to find the outage", got)
+	}
+	// another key, and more requests, within the back-off skip the database
+	c.advance(DefaultNegativeTTL - time.Second)
+	for range 3 {
+		wantPrincipal(t, a, goodKey)
+		wantPrincipal(t, a, other)
+	}
+	if got := s.count() - before; got != 1 {
+		t.Errorf("lookups = %d, want 1: stale keys are served without retrying during the back-off", got)
+	}
+	// unknown keys still try the database, and fail closed
+	wantErr(t, a, Prefix+"unknown", errDown)
+
+	c.advance(DefaultNegativeTTL)
+	s.set(func(f *fakeStore) { f.err = nil })
+	n := s.count()
+	wantPrincipal(t, a, goodKey)
+	if s.count() == n {
+		t.Error("no lookup after the back-off ended")
+	}
+	c.advance(time.Second)
+	n = s.count()
+	wantPrincipal(t, a, other)
+	if s.count() == n {
+		t.Error("back-off kept after a lookup succeeded")
+	}
+}

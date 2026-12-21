@@ -235,7 +235,7 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 	if store.ValidateSubscriptionName(subscription) != nil {
 		return "", errors.New("vault: invalid subscription name")
 	}
-	v, err := c.cached(ctx, c.subscriptionPath(subscription), oauthTokenField)
+	v, err := c.cached(ctx, c.subscriptionPath(subscription), false, oauthTokenField)
 	if err != nil {
 		return "", fmt.Errorf("setup-token: %w", err)
 	}
@@ -282,10 +282,22 @@ func (c Credentials) GoString() string {
 // rotated password is served until the cache TTL expires. It returns
 // ErrNotConfigured when VAULT_DB_CREDENTIALS_PATH is unset.
 func (c *Client) DBCredentials(ctx context.Context) (Credentials, error) {
+	return c.dbCredentials(ctx, false)
+}
+
+// RefreshDBCredentials is DBCredentials, but reads Vault even when the cached
+// copy is within its TTL, for when the database rejected the cached password.
+// A denial or a refresh that failed within the back-off is still served from
+// the cache, so repeated calls do not hammer Vault.
+func (c *Client) RefreshDBCredentials(ctx context.Context) (Credentials, error) {
+	return c.dbCredentials(ctx, true)
+}
+
+func (c *Client) dbCredentials(ctx context.Context, force bool) (Credentials, error) {
 	if c.cfg.DBCredentialsPath == "" {
 		return Credentials{}, fmt.Errorf("db credentials: %w", ErrNotConfigured)
 	}
-	v, err := c.cached(ctx, c.cfg.KVMount+"/data/"+c.cfg.DBCredentialsPath, usernameField, passwordField)
+	v, err := c.cached(ctx, c.cfg.KVMount+"/data/"+c.cfg.DBCredentialsPath, force, usernameField, passwordField)
 	if err != nil {
 		return Credentials{}, fmt.Errorf("db credentials: %w", err)
 	}
@@ -301,8 +313,9 @@ func (c *Client) subscriptionPath(name string) string {
 // cached serves a fresh copy, else waits for the path's single refresh. A
 // caller holding a servable stale copy waits at most until staleWait after the
 // refresh started; within unavailableBackoff of a failed refresh it does not
-// start one.
-func (c *Client) cached(ctx context.Context, path string, fields ...string) ([]string, error) {
+// start one. force skips serving a copy within its TTL and waits for the
+// refresh rather than serving that copy stale.
+func (c *Client) cached(ctx context.Context, path string, force bool, fields ...string) ([]string, error) {
 	now := c.now()
 	c.mu.Lock()
 	e, ok := c.cache[path]
@@ -314,11 +327,11 @@ func (c *Client) cached(ctx context.Context, path string, fields ...string) ([]s
 				c.mu.Unlock()
 				return nil, e.err
 			}
-		case now.Sub(e.fetched) < c.cfg.CacheTTL,
+		case !force && now.Sub(e.fetched) < c.cfg.CacheTTL,
 			c.servable(e, now) && !e.failedAt.IsZero() && now.Sub(e.failedAt) < unavailableBackoff:
 			c.mu.Unlock()
 			return e.values, nil
-		case c.servable(e, now):
+		case c.servable(e, now) && !force:
 			stale = e.values
 		}
 	}

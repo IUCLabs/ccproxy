@@ -77,13 +77,17 @@ connects and applies migrations in the background, retrying with backoff from
 does not restart the process. Connecting is cut off after 30 seconds and
 migrations, including the wait for another replica's migration lock, after 5
 minutes. Each retry asks for the credentials again, so a password rotated
-during an outage is used once `VAULT_CACHE_TTL` expires.
+during an outage is used once `VAULT_CACHE_TTL` expires; a retry after the
+database rejected the password reads Vault past the cache.
 
 Once open, the database is pinged every 10 seconds. After a minute of failed
-pings ccproxy opens a new pool with fresh credentials from Vault and swaps it
-in; the old pool keeps serving until then. A password rotated in Vault is
-picked up this way once the old pool's connections are recycled, without a
-restart.
+pings ccproxy opens a new pool with credentials read from Vault past the cache
+and swaps it in; the old pool keeps serving until then, and a lookup that
+lands on it just as it is closed is retried on the new one. A rotated password
+leaves the old pool's open sessions working, so pings can keep passing while
+new connections are refused: as soon as a ping or key lookup is refused for
+its credentials (SQLSTATE `28P01` or `28000`), ccproxy reopens the pool the
+same way, at most once every 30 seconds, without a restart.
 
 ### Keys
 
@@ -96,7 +100,10 @@ seconds and a rejected one for 5 seconds, so a revocation takes effect within
 
 While the database cannot answer, a key accepted in the last 30 seconds plus a
 5-minute stale grace keeps working; any other key gets a 503, never a 401, so
-ccproxy fails closed without telling the client its key is bad.
+ccproxy fails closed without telling the client its key is bad. For 5 seconds
+after a failed lookup such cached keys are served without asking the database
+again, so a hanging database does not hold every request for the 2-second
+lookup timeout.
 
 ### Vault
 

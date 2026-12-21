@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -21,13 +22,20 @@ import (
 type fakeStore struct {
 	pingErr   error
 	lookupErr error
-	closed    atomic.Int32
+	// onLookup runs inside LookupKey, before it returns.
+	onLookup func()
+	lookups  atomic.Int32
+	closed   atomic.Int32
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
 func (f *fakeStore) Close()                     { f.closed.Add(1) }
 
 func (f *fakeStore) LookupKey(context.Context, []byte) (store.Key, error) {
+	f.lookups.Add(1)
+	if f.onLookup != nil {
+		f.onLookup()
+	}
 	return store.Key{Role: "agents"}, f.lookupErr
 }
 
@@ -36,13 +44,19 @@ func (f *fakeStore) GetRole(context.Context, string) (store.Role, error) {
 }
 
 type fakeCreds struct {
-	creds vault.Credentials
-	err   error
-	calls atomic.Int32
+	creds     vault.Credentials
+	err       error
+	calls     atomic.Int32
+	refreshes atomic.Int32
 }
 
 func (f *fakeCreds) DBCredentials(context.Context) (vault.Credentials, error) {
 	f.calls.Add(1)
+	return f.creds, f.err
+}
+
+func (f *fakeCreds) RefreshDBCredentials(context.Context) (vault.Credentials, error) {
+	f.refreshes.Add(1)
 	return f.creds, f.err
 }
 
@@ -126,7 +140,7 @@ func TestOpenDBAttemptCredentialError(t *testing.T) {
 		t.Fatal("store opened without credentials")
 		return nil, nil
 	}
-	_, err := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, discardLog())(t.Context())
+	_, err := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, discardLog())(t.Context(), false)
 	if err == nil || !strings.Contains(err.Error(), "vault down") {
 		t.Errorf("err = %v, want the credential error", err)
 	}
@@ -135,7 +149,7 @@ func TestOpenDBAttemptCredentialError(t *testing.T) {
 func TestDBOpenerRetriesWithBackoff(t *testing.T) {
 	s := &fakeStore{}
 	var attempts int
-	open := func(context.Context) (dbStore, error) {
+	open := func(context.Context, bool) (dbStore, error) {
 		attempts++
 		if attempts < 6 {
 			return nil, errors.New("connection refused")
@@ -179,7 +193,7 @@ func TestDBOpenerRetriesWithBackoff(t *testing.T) {
 func TestDBOpenerStopsOnShutdownWhileRetrying(t *testing.T) {
 	var mu sync.Mutex
 	attempts := 0
-	open := func(context.Context) (dbStore, error) {
+	open := func(context.Context, bool) (dbStore, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		attempts++
@@ -208,7 +222,7 @@ func TestDBOpenerStopsOnShutdownWhileRetrying(t *testing.T) {
 
 func TestDBOpenerCancelsSlowAttemptOnShutdown(t *testing.T) {
 	started := make(chan struct{})
-	open := func(ctx context.Context) (dbStore, error) {
+	open := func(ctx context.Context, _ bool) (dbStore, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -232,7 +246,7 @@ func TestDBOpenerCancelsSlowAttemptOnShutdown(t *testing.T) {
 
 func TestDBOpenerReadyPing(t *testing.T) {
 	s := &fakeStore{pingErr: errors.New("server closed the connection")}
-	o := newDBOpener(func(context.Context) (dbStore, error) { return s, nil }, discardLog())
+	o := newDBOpener(func(context.Context, bool) (dbStore, error) { return s, nil }, discardLog())
 	runToOpen(t, o)
 	if err := o.Ready(); !errors.Is(err, errDBUnreachable) {
 		t.Errorf("Ready() = %v, want errDBUnreachable", err)
@@ -316,7 +330,7 @@ func TestReadiness(t *testing.T) {
 // Retry backoffs return at once.
 func watchOpener(open func() (dbStore, error), ticks int, onTick func(tick int)) (*dbOpener, *bytes.Buffer) {
 	var buf bytes.Buffer
-	o := newDBOpener(func(context.Context) (dbStore, error) { return open() }, slog.New(slog.NewJSONHandler(&buf, nil)))
+	o := newDBOpener(func(context.Context, bool) (dbStore, error) { return open() }, slog.New(slog.NewJSONHandler(&buf, nil)))
 	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
 	o.now = func() time.Time { return now }
 	tick := 0
@@ -423,7 +437,7 @@ func TestDBOpenerKeepsOldStoreWhileReopenFails(t *testing.T) {
 
 func TestDBOpenerKeyLookupsFollowTheOpenStore(t *testing.T) {
 	s := &fakeStore{}
-	o := newDBOpener(func(context.Context) (dbStore, error) { return s, nil }, discardLog())
+	o := newDBOpener(func(context.Context, bool) (dbStore, error) { return s, nil }, discardLog())
 	if _, err := o.LookupKey(t.Context(), nil); !errors.Is(err, errDBNotOpen) {
 		t.Errorf("LookupKey before open = %v, want errDBNotOpen", err)
 	}
@@ -499,10 +513,236 @@ func TestOpenDBAttemptRedactsMigrationLogs(t *testing.T) {
 		return &fakeStore{}, nil
 	}
 	var buf bytes.Buffer
-	if _, err := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, slog.New(slog.NewJSONHandler(&buf, nil)))(t.Context()); err != nil {
+	if _, err := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, slog.New(slog.NewJSONHandler(&buf, nil)))(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	if out := buf.String(); strings.Contains(out, password) || !strings.Contains(out, "[redacted]") {
 		t.Errorf("migration log not redacted: %s", out)
+	}
+}
+
+// connectAuthErr is shaped like the error pgxpool returns when a new
+// connection is refused: the PgError under a join and a per-dial wrapper.
+func connectAuthErr(code, password string) error {
+	pgErr := &pgconn.PgError{Severity: "FATAL", Code: code, Message: "password authentication failed for user \"ccproxy\" " + password}
+	return fmt.Errorf("failed to connect: %w", errors.Join(fmt.Errorf("server error: %w", pgErr)))
+}
+
+func TestRedactingStoreClassifiesAuthFailures(t *testing.T) {
+	const password = "s3cr/et@pw"
+	inner := &fakeStore{}
+	s := &redactingStore{dbStore: inner, creds: vault.NewCredentials("ccproxy", password)}
+	for _, tc := range []struct {
+		name string
+		err  error
+		auth bool
+	}{
+		{"invalid password", connectAuthErr("28P01", password), true},
+		{"invalid authorization", connectAuthErr("28000", password), true},
+		{"admin shutdown", connectAuthErr("57P01", password), false},
+		{"plain", errors.New("connection refused " + password), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner.lookupErr, inner.pingErr = tc.err, tc.err
+			_, kerr := s.LookupKey(t.Context(), nil)
+			for _, err := range []error{kerr, s.Ping(t.Context())} {
+				if errors.Is(err, errDBAuth) != tc.auth {
+					t.Errorf("errors.Is(%v, errDBAuth) = %v, want %v", err, !tc.auth, tc.auth)
+				}
+				if strings.Contains(err.Error(), password) {
+					t.Errorf("err holds the password: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenDBAttemptClassifiesAuthFailure(t *testing.T) {
+	creds := &fakeCreds{creds: vault.NewCredentials("ccproxy", "pw")}
+	open := func(context.Context, string, *slog.Logger) (dbStore, error) {
+		return nil, connectAuthErr("28P01", "pw")
+	}
+	_, err := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, discardLog())(t.Context(), false)
+	if !errors.Is(err, errDBAuth) || strings.Contains(err.Error(), "pw\"") {
+		t.Errorf("err = %v, want a redacted errDBAuth", err)
+	}
+}
+
+func TestOpenDBAttemptRefreshBypassesVaultCache(t *testing.T) {
+	creds := &fakeCreds{creds: vault.NewCredentials("ccproxy", "pw")}
+	open := func(context.Context, string, *slog.Logger) (dbStore, error) { return &fakeStore{}, nil }
+	attempt := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, discardLog())
+	if _, err := attempt(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if creds.refreshes.Load() != 1 || creds.calls.Load() != 0 {
+		t.Errorf("refreshes, cached reads = %d, %d; want 1, 0", creds.refreshes.Load(), creds.calls.Load())
+	}
+	if _, err := attempt(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if creds.refreshes.Load() != 1 || creds.calls.Load() != 1 {
+		t.Errorf("refreshes, cached reads = %d, %d; want 1, 1", creds.refreshes.Load(), creds.calls.Load())
+	}
+}
+
+func TestDBOpenerRetriesRejectedOpenWithRefreshedCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []bool
+	}{
+		{"auth failure", redactErr(connectAuthErr("28P01", ""), ""), []bool{false, true}},
+		{"other failure", errors.New("connection refused"), []bool{false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var refreshes []bool
+			o := newDBOpener(func(_ context.Context, refresh bool) (dbStore, error) {
+				if refreshes = append(refreshes, refresh); len(refreshes) == 1 {
+					return nil, tc.err
+				}
+				return &fakeStore{}, nil
+			}, discardLog())
+			o.sleep = func(context.Context, time.Duration) error { return nil }
+			runToOpen(t, o)
+			defer o.Close()
+			if len(refreshes) != 2 || refreshes[0] != tc.want[0] || refreshes[1] != tc.want[1] {
+				t.Errorf("refresh per attempt = %v, want %v", refreshes, tc.want)
+			}
+		})
+	}
+}
+
+// After a password rotation the old pool's sessions still answer pings, but
+// lookups needing a new connection are refused; that alone must reopen.
+func TestDBOpenerReopensOnAuthFailureWhilePingsPass(t *testing.T) {
+	authErr := redactErr(connectAuthErr("28P01", ""), "")
+	var opened []*fakeStore
+	var refreshes []bool
+	var openTimes []time.Time
+	o, buf := watchOpener(nil, 12, func(int) {})
+	o.open = func(_ context.Context, refresh bool) (dbStore, error) {
+		s := &fakeStore{}
+		if len(opened) < 2 {
+			// the first reopen still reads the old password from Vault
+			s.lookupErr = authErr
+		}
+		opened = append(opened, s)
+		refreshes = append(refreshes, refresh)
+		openTimes = append(openTimes, o.now())
+		return s, nil
+	}
+	watch := o.sleep
+	o.sleep = func(ctx context.Context, d time.Duration) error {
+		err := watch(ctx, d)
+		if err == nil && d == o.watchInterval {
+			if _, lerr := o.LookupKey(t.Context(), nil); lerr != nil && !errors.Is(lerr, errDBAuth) {
+				t.Errorf("LookupKey err = %v, want errDBAuth or nil", lerr)
+			}
+		}
+		return err
+	}
+	o.Run(t.Context())
+
+	if len(opened) != 3 {
+		t.Fatalf("opens = %d, want 3: the first, a reopen still refused, then one that works", len(opened))
+	}
+	for i := 1; i < len(openTimes); i++ {
+		if gap := openTimes[i].Sub(openTimes[i-1]); gap < o.authReopenEvery {
+			t.Errorf("reopen %d came %v after the last, want at least %v", i, gap, o.authReopenEvery)
+		}
+		if !refreshes[i] {
+			t.Errorf("reopen %d did not refresh the Vault credentials", i)
+		}
+	}
+	if opened[0].closed.Load() != 1 || opened[1].closed.Load() != 1 {
+		t.Error("replaced stores not closed")
+	}
+	if s, err := o.current(); err != nil || s != opened[2] {
+		t.Errorf("current store = %v, %v; want the last reopened one", s, err)
+	}
+	if n := strings.Count(buf.String(), "database rejected credentials"); n != 2 {
+		t.Errorf("auth reopen logged %d times, want 2: %s", n, buf)
+	}
+	o.Close()
+}
+
+func TestDBOpenerIgnoresAuthFailureFromReplacedStore(t *testing.T) {
+	old := &fakeStore{lookupErr: redactErr(connectAuthErr("28P01", ""), "")}
+	fresh := &fakeStore{}
+	o := newDBOpener(nil, discardLog())
+	o.store = fresh
+	o.signalAuthFailure(old)
+	select {
+	case <-o.authFailed:
+		t.Error("a store no longer open signalled a reopen")
+	default:
+	}
+	o.signalAuthFailure(fresh)
+	select {
+	case <-o.authFailed:
+	default:
+		t.Error("the open store's auth failure was not signalled")
+	}
+}
+
+func TestDBOpenerRetriesOnStoreSwappedMidCall(t *testing.T) {
+	fresh := &fakeStore{}
+	old := &fakeStore{lookupErr: errors.New("closed pool")}
+	o := newDBOpener(nil, discardLog())
+	o.store = old
+	old.onLookup = func() {
+		o.mu.Lock()
+		o.store = fresh
+		o.mu.Unlock()
+	}
+	if k, err := o.LookupKey(t.Context(), nil); err != nil || k.Role != "agents" {
+		t.Errorf("LookupKey across a swap = %+v, %v; want the new store's answer", k, err)
+	}
+	if old.lookups.Load() != 1 || fresh.lookups.Load() != 1 {
+		t.Errorf("lookups old, new = %d, %d; want 1, 1", old.lookups.Load(), fresh.lookups.Load())
+	}
+
+	stuck := &fakeStore{lookupErr: errors.New("connection refused")}
+	o.store = stuck
+	if _, err := o.LookupKey(t.Context(), nil); err == nil {
+		t.Error("LookupKey on a failing store succeeded")
+	}
+	if stuck.lookups.Load() != 1 {
+		t.Errorf("lookups = %d, want 1: no retry without a swap", stuck.lookups.Load())
+	}
+}
+
+func TestDBOpenerAuthFailureCutsWatchSleepShort(t *testing.T) {
+	first := &fakeStore{lookupErr: redactErr(connectAuthErr("28P01", ""), "")}
+	reopened := make(chan bool, 1)
+	opens := 0
+	o := newDBOpener(func(_ context.Context, refresh bool) (dbStore, error) {
+		if opens++; opens == 1 {
+			return first, nil
+		}
+		reopened <- refresh
+		return &fakeStore{}, nil
+	}, discardLog())
+	o.watchInterval, o.authReopenEvery = time.Hour, 0
+	ctx, cancel := context.WithCancel(t.Context())
+	go o.Run(ctx)
+	defer func() { cancel(); o.Close() }()
+	for {
+		if s, err := o.current(); err == nil && s == first {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := o.LookupKey(t.Context(), nil); !errors.Is(err, errDBAuth) {
+		t.Fatalf("LookupKey err = %v, want errDBAuth", err)
+	}
+	select {
+	case refresh := <-reopened:
+		if !refresh {
+			t.Error("reopen did not refresh the Vault credentials")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reopen within the hour-long watch interval")
 	}
 }

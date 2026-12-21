@@ -47,7 +47,9 @@ type Options struct {
 	// NegativeTTL is how long a rejected key is rejected without a lookup.
 	NegativeTTL time.Duration
 	// StaleGrace is how long past PositiveTTL an accepted key keeps working
-	// while the database cannot be reached.
+	// while the database cannot be reached. For NegativeTTL after a failed
+	// lookup such keys are served without trying the database again, so a
+	// hanging database does not add LookupTimeout to every request.
 	StaleGrace time.Duration
 	// LookupTimeout bounds one database lookup.
 	LookupTimeout time.Duration
@@ -79,6 +81,8 @@ type Authenticator struct {
 	mu        sync.Mutex
 	cache     map[[sha256.Size]byte]entry
 	lastSweep time.Time
+	// failedAt is when the last lookup failed, zero once one succeeds.
+	failedAt time.Time
 }
 
 // New returns an Authenticator reading keys from s.
@@ -114,15 +118,21 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 	}
 	hash := sha256.Sum256([]byte(key))
 	now := a.opts.Now()
-	cached, ok := a.get(hash)
+	cached, ok, failedAt := a.get(hash)
 	if ok && (a.fresh(cached, now) || (cached.valid && !now.Before(cached.keyExpiry))) {
+		return cached.result(now)
+	}
+	stale := ok && cached.valid && now.Before(cached.fetched.Add(a.opts.PositiveTTL+a.opts.StaleGrace))
+	if stale && !failedAt.IsZero() && now.Before(failedAt.Add(a.opts.NegativeTTL)) {
 		return cached.result(now)
 	}
 	v, err, _ := a.flight.Do(string(hash[:]), func() (any, error) {
 		// shared by every waiter, so one caller's cancellation must not fail the rest
 		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.opts.LookupTimeout)
 		defer cancel()
-		return a.fetch(lctx, hash)
+		e, err := a.fetch(lctx, hash)
+		a.setFailed(err)
+		return e, err
 	})
 	if err == nil {
 		if a.stale.Swap(false) {
@@ -130,7 +140,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 		}
 		return v.(entry).result(a.opts.Now())
 	}
-	if ok && cached.valid && now.Before(cached.fetched.Add(a.opts.PositiveTTL+a.opts.StaleGrace)) {
+	if stale {
 		if !a.stale.Swap(true) {
 			a.log.Warn("key lookup failed; serving cached keys", "err", err, "stale_grace", a.opts.StaleGrace)
 		}
@@ -192,11 +202,20 @@ func (a *Authenticator) useful(e entry, now time.Time) bool {
 	return a.fresh(e, now)
 }
 
-func (a *Authenticator) get(hash [sha256.Size]byte) (entry, bool) {
+func (a *Authenticator) get(hash [sha256.Size]byte) (entry, bool, time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.cache[hash]
-	return e, ok
+	return e, ok, a.failedAt
+}
+
+func (a *Authenticator) setFailed(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failedAt = time.Time{}
+	if err != nil {
+		a.failedAt = a.opts.Now()
+	}
 }
 
 // put caches e and returns it. A full cache is swept of entries that can no
