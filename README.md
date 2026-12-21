@@ -111,6 +111,13 @@ after a failed lookup such cached keys are served without asking the database
 again, so a hanging database does not hold every request for the 2-second
 lookup timeout.
 
+Each accepted request, cached or not, records when its key was last used in
+memory; every minute, and once more on shutdown, each replica writes the latest
+time per key to the store's `last_used_at` in one statement, so requests never
+wait on the database. A failed write is retried on the next flush. Each replica
+holds at most 100,000 keys between flushes; uses of further keys are dropped and
+logged.
+
 ### Vault
 
 ccproxy logs in with its service-account JWT and logs in again at two thirds of

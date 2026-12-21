@@ -470,3 +470,67 @@ func TestOutageServesStaleWithoutLookupDuringBackOff(t *testing.T) {
 		t.Error("back-off kept after a lookup succeeded")
 	}
 }
+
+type useLog struct {
+	mu   sync.Mutex
+	uses []string
+	at   []time.Time
+}
+
+func (u *useLog) Used(id string, at time.Time) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.uses = append(u.uses, id)
+	u.at = append(u.at, at)
+}
+
+func (u *useLog) count() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.uses)
+}
+
+func TestReportsUseOnMissHitAndStaleServe(t *testing.T) {
+	c := &clock{now: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)}
+	s := newFakeStore(c.now)
+	u := &useLog{}
+	a := New(s, slog.New(slog.DiscardHandler), Options{Now: c.Now, Used: u.Used})
+
+	wantPrincipal(t, a, goodKey)
+	c.advance(time.Second)
+	wantPrincipal(t, a, goodKey)
+	c.advance(DefaultPositiveTTL)
+	s.set(func(f *fakeStore) { f.err = errDown })
+	wantPrincipal(t, a, goodKey)
+
+	if u.count() != 3 {
+		t.Fatalf("uses = %v, want one per accepted request", u.uses)
+	}
+	for i, id := range u.uses {
+		if id != "k1" {
+			t.Errorf("use %d id = %q, want the key's id", i, id)
+		}
+	}
+	if !u.at[2].Equal(c.Now()) {
+		t.Errorf("stale-serve use at %v, want %v", u.at[2], c.Now())
+	}
+}
+
+func TestDoesNotReportRejectedKeys(t *testing.T) {
+	c := &clock{now: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)}
+	s := newFakeStore(c.now)
+	s.keys[string(hashOf(Prefix+"nosub"))] = store.Key{ID: "k2", Role: "empty", ExpiresAt: c.now.Add(time.Hour)}
+	s.roles["empty"] = store.Role{Name: "empty"}
+	u := &useLog{}
+	a := New(s, slog.New(slog.DiscardHandler), Options{Now: c.Now, Used: u.Used})
+
+	wantErr(t, a, Prefix+"unknown", proxy.ErrInvalidKey)
+	wantErr(t, a, Prefix+"nosub", ErrNoSubscription)
+	wantPrincipal(t, a, goodKey)
+	c.advance(2 * time.Hour)
+	wantErr(t, a, goodKey, proxy.ErrInvalidKey)
+
+	if u.count() != 1 {
+		t.Errorf("uses = %v, want only the one accepted request", u.uses)
+	}
+}

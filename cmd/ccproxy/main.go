@@ -17,6 +17,7 @@ import (
 	"github.com/IUCLabs/ccproxy/internal/config"
 	"github.com/IUCLabs/ccproxy/internal/devconfig"
 	"github.com/IUCLabs/ccproxy/internal/keyauth"
+	"github.com/IUCLabs/ccproxy/internal/lastused"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/server"
 	"github.com/IUCLabs/ccproxy/internal/vault"
@@ -89,10 +90,12 @@ func newServeCmd() *cobra.Command {
 			}
 			var auth proxy.Authenticator = keys
 			var db *dbOpener
+			var used *lastused.Recorder
 			if cfg.DB.Enabled() {
 				db = newDBOpener(openDBAttempt(cfg.DB, vc, openStore, log), log)
 				dbReady = db.Ready
-				auth = keyauth.New(db, log, keyauth.Options{})
+				used = lastused.New(db.toucher, log, lastused.Options{})
+				auth = keyauth.New(db, log, keyauth.Options{Used: used.Used})
 			}
 			hasKeySource := cfg.DevConfigFile != "" || db != nil
 			ready := readiness(hasKeySource, vaultReady, dbReady)
@@ -112,6 +115,8 @@ func newServeCmd() *cobra.Command {
 			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready}
 			return runServe(cmd.Context(), vc, db, func(ctx context.Context) error {
 				if db != nil {
+					// deferred, so both stop after the server drains and before the store closes
+					defer used.Start(ctx)()
 					defer newKeyReaper(db.purger, cfg.Reaper, log).start(ctx)()
 				}
 				return server.Serve(ctx, ln, api, opts)
