@@ -21,17 +21,14 @@ type keyPurger interface {
 
 var _ keyPurger = (*store.Store)(nil)
 
-// PurgeKeys strips the password from purge errors, as Ping does.
+// PurgeKeys redacts and classifies purge errors, as Ping does.
 func (s redactingStore) PurgeKeys(ctx context.Context, cutoff time.Time) (int64, bool, error) {
 	p, ok := s.dbStore.(keyPurger)
 	if !ok {
 		return 0, false, errNoPurge
 	}
 	n, ran, err := p.PurgeKeys(ctx, cutoff)
-	if err != nil {
-		err = errors.New(redact(err, s.password))
-	}
-	return n, ran, err
+	return n, ran, s.redact(err)
 }
 
 // purger returns the open store, or nil until Run has opened it.

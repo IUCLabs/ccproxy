@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/IUCLabs/ccproxy/internal/config"
+	"github.com/IUCLabs/ccproxy/internal/vault"
 )
 
 type purgeCall struct {
@@ -171,7 +172,7 @@ func TestDefaultJitterWithinInterval(t *testing.T) {
 func TestRedactingStorePurgeKeys(t *testing.T) {
 	inner := &fakePurger{n: 2, ran: true, err: errors.New("auth failed for password s3cret")}
 	o := newDBOpener(nil, discardLog())
-	o.store = redactingStore{dbStore: inner, password: "s3cret"}
+	o.store = redactingStore{dbStore: inner, creds: vault.NewCredentials("ccproxy", "s3cret")}
 	p := o.purger()
 	if p == nil {
 		t.Fatal("purger() = nil for an open store")
