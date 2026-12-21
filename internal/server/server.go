@@ -7,9 +7,9 @@ import (
 	"net"
 	"net/http"
 	"time"
-)
 
-const shutdownTimeout = 10 * time.Second
+	"github.com/IUCLabs/ccproxy/internal/config"
+)
 
 // APIRoutes are the Anthropic API routes served by the proxy.
 var APIRoutes = []string{
@@ -18,29 +18,48 @@ var APIRoutes = []string{
 	"GET /v1/models",
 }
 
+// Options configures Serve.
+type Options struct {
+	// DrainTimeout bounds how long shutdown waits for requests in flight; <= 0 means config.DefaultDrainTimeout.
+	DrainTimeout time.Duration
+	// Ready reports an error while the server cannot serve API requests; nil
+	// means always ready.
+	Ready func() error
+}
+
 // Handler returns the ccproxy routes, sending APIRoutes to api; any other path
-// is a 404.
-func Handler(api http.Handler) http.Handler {
+// is a 404. /readyz answers 503 while ready returns an error.
+func Handler(api http.Handler, ready func() error) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", ok)
-	mux.HandleFunc("GET /readyz", ok)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if ready != nil {
+			if err := ready(); err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	for _, r := range APIRoutes {
 		mux.Handle(r, api)
 	}
 	return mux
 }
 
-func ok(w http.ResponseWriter, _ *http.Request) {
-	_, _ = w.Write([]byte("ok\n"))
-}
-
 // Serve handles requests on ln until ctx is cancelled, then waits up to
-// shutdownTimeout for in-flight requests.
-func Serve(ctx context.Context, ln net.Listener, api http.Handler) error {
-	return serve(ctx, ln, Handler(api))
+// opts.DrainTimeout for in-flight requests.
+func Serve(ctx context.Context, ln net.Listener, api http.Handler, opts Options) error {
+	drain := opts.DrainTimeout
+	if drain <= 0 {
+		drain = config.DefaultDrainTimeout
+	}
+	return serve(ctx, ln, Handler(api, opts.Ready), drain)
 }
 
-func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
+func serve(ctx context.Context, ln net.Listener, h http.Handler, drain time.Duration) error {
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 
 	errc := make(chan error, 1)
@@ -52,7 +71,7 @@ func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drain)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return errors.Join(err, srv.Close())

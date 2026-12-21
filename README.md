@@ -32,9 +32,17 @@ client's `anthropic-beta` flags. Everything else, including streamed events and
 error responses, passes through unchanged. Bodies and credentials are never
 logged.
 
-Every other path returns 404. On SIGINT or SIGTERM the server stops accepting
-connections and waits up to 10 seconds for requests in flight. A second signal
-ends it at once.
+Every other path returns 404. `/readyz` returns 503 while no key source is
+configured. On SIGINT or SIGTERM the server stops accepting connections and
+waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
+finish. A second signal ends it at once. In Kubernetes, set
+`terminationGracePeriodSeconds` a little above `DRAIN_TIMEOUT`.
+
+ccproxy waits up to 10 minutes for the upstream's response headers, the same
+as Claude Code's default `API_TIMEOUT_MS`, which bounds each request attempt's
+wait for headers, not how long a stream runs. A non-streaming reply sends its
+headers only once it is generated. ccproxy sets no timeout on the response
+body; only the shutdown drain can end a stream early.
 
 ## Configuration
 
@@ -43,6 +51,7 @@ ends it at once.
 | `LISTEN_ADDR` | `:8000` | Listen address |
 | `UPSTREAM_URL` | `https://api.anthropic.com` | Anthropic API base URL |
 | `DEV_CONFIG_FILE` | unset | Development config file; without it every API request is rejected |
+| `DRAIN_TIMEOUT` | `10m` | Longest wait for requests in flight at shutdown, as a Go duration |
 
 ### Development config file
 

@@ -8,11 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 )
+
+// ResponseHeaderTimeout matches Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
+const ResponseHeaderTimeout = 10 * time.Minute
 
 // OAuthBeta is the anthropic-beta flag that lets the upstream accept an OAuth
 // token as a bearer credential.
@@ -63,11 +68,28 @@ func New(upstream string, auth Authenticator, tokens TokenSource, log *slog.Logg
 			pr.SetURL(target)
 			rewriteHeaders(pr.Out.Header, pr.In.Context().Value(tokenCtxKey{}).(string))
 		},
+		Transport:     newTransport(ResponseHeaderTimeout),
 		FlushInterval: -1,
 		ErrorLog:      slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 		ErrorHandler:  p.upstreamError,
 	}
 	return p, nil
+}
+
+// newTransport bounds connection setup and the wait for response headers but
+// never the body, so long streams are not cut.
+func newTransport(headerTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+	}
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {

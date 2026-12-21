@@ -66,6 +66,9 @@ func TestLoadRejectsInvalidFiles(t *testing.T) {
 	good := hash(key)
 	for _, tc := range []struct{ name, content, want string }{
 		{"not json", `{`, "unexpected EOF"},
+		{"second object", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + good + `"]}{}`, "after the JSON object"},
+		{"trailing garbage", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + good + `"]} x`, "after the JSON object"},
+		{"trailing comma", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + good + `"]},`, "after the JSON object"},
 		{"unknown field", `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["` + good + `"],"keys":[]}`, "unknown field"},
 		{"no name", `{"subscription":{"oauth_token":"t"},"key_sha256":["` + good + `"]}`, "required"},
 		{"no token", `{"subscription":{"name":"a"},"key_sha256":["` + good + `"]}`, "required"},
@@ -80,6 +83,12 @@ func TestLoadRejectsInvalidFiles(t *testing.T) {
 				t.Errorf("err = %v, want it to mention %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadAllowsTrailingWhitespace(t *testing.T) {
+	if _, err := Load(write(t, `{"subscription":{"name":"a","oauth_token":"t"},"key_sha256":["`+hash(key)+`"]}`+"\n\t \n")); err != nil {
+		t.Fatal(err)
 	}
 }
 

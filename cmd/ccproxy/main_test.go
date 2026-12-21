@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -102,21 +103,36 @@ func TestSecondSignalKillsDrainingServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	// connections are accepted in order, so this reply proves held was accepted
-	resp, err := http.Get("http://" + started.Addr + "/healthz")
+	resp, err := http.Get("http://" + started.Addr + "/readyz")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("readyz without a key source = %d, want 503", resp.StatusCode)
+	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	for {
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		c, err := net.Dial("tcp", started.Addr)
 		if err != nil {
 			break
 		}
 		_ = c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("listener still open 10s after SIGTERM")
+		}
+	}
+
+	// the first signal must start a drain, not end the process
+	if err := held.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var ne net.Error
+	if _, err := held.Read(make([]byte, 1)); !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("held connection read = %v, want a timeout while the server drains", err)
 	}
 
 	// repeat the signal: default handling returns shortly after the drain starts
@@ -125,11 +141,14 @@ func TestSecondSignalKillsDrainingServer(t *testing.T) {
 		_ = cmd.Wait()
 		close(exited)
 	}()
+	giveUp := time.After(10 * time.Second)
 	for done := false; !done; {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case <-exited:
 			done = true
+		case <-giveUp:
+			t.Fatal("server still running 10s after repeated SIGTERMs")
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -142,6 +161,7 @@ func TestServeRejectsBadConfig(t *testing.T) {
 	for _, tc := range []struct{ name, env, value string }{
 		{"missing dev config", "DEV_CONFIG_FILE", "/nonexistent/dev.json"},
 		{"bad upstream", "UPSTREAM_URL", "not-a-url"},
+		{"bad drain timeout", "DRAIN_TIMEOUT", "forever"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("LISTEN_ADDR", "127.0.0.1:0")

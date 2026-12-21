@@ -72,13 +72,18 @@ func newFixture(t *testing.T, upstream http.HandlerFunc, auth Authenticator, tok
 }
 
 func TestForwardsWithUpstreamCredentials(t *testing.T) {
+	const clientBeta = "claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,"
 	for _, tc := range []struct {
-		name   string
-		header map[string]string
+		name     string
+		header   map[string]string
+		wantBeta string
 	}{
-		{"x-api-key", map[string]string{"X-Api-Key": goodKey}},
-		{"bearer", map[string]string{"Authorization": "Bearer " + goodKey}},
-		{"lowercase bearer", map[string]string{"Authorization": "bearer " + goodKey}},
+		{"x-api-key", map[string]string{"X-Api-Key": goodKey}, clientBeta + OAuthBeta},
+		{"bearer", map[string]string{"Authorization": "Bearer " + goodKey}, clientBeta + OAuthBeta},
+		{"lowercase bearer", map[string]string{"Authorization": "bearer " + goodKey}, clientBeta + OAuthBeta},
+		{"x-api-key with another bearer", map[string]string{"X-Api-Key": goodKey, "Authorization": "Bearer sk-ant-client-other"}, clientBeta + OAuthBeta},
+		// hop-by-hop headers are stripped before the rewrite, which then sets its own
+		{"connection lists credentials", map[string]string{"X-Api-Key": goodKey, "Connection": "Authorization, X-Api-Key, Anthropic-Beta"}, OAuthBeta},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type seen struct {
@@ -119,7 +124,7 @@ func TestForwardsWithUpstreamCredentials(t *testing.T) {
 			want := map[string]string{
 				"Authorization":            "Bearer " + upstreamTok,
 				"X-Api-Key":                "",
-				"Anthropic-Beta":           "claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14," + OAuthBeta,
+				"Anthropic-Beta":           tc.wantBeta,
 				"Anthropic-Version":        "2023-06-01",
 				"User-Agent":               "client/1.0",
 				"X-Claude-Code-Session-Id": "session-1",
@@ -130,8 +135,17 @@ func TestForwardsWithUpstreamCredentials(t *testing.T) {
 					t.Errorf("upstream %s = %q, want %q", k, g, v)
 				}
 			}
-			if n := len(up.header.Values("Authorization")); n != 1 {
-				t.Errorf("upstream has %d Authorization headers", n)
+			for _, k := range []string{"Authorization", "Anthropic-Beta"} {
+				if n := len(up.header.Values(k)); n != 1 {
+					t.Errorf("upstream has %d %s headers", n, k)
+				}
+			}
+			for k, vs := range up.header {
+				for _, v := range vs {
+					if strings.Contains(v, goodKey) || strings.Contains(v, "sk-ant-client-other") {
+						t.Errorf("upstream %s carries a client credential: %q", k, v)
+					}
+				}
 			}
 
 			if resp.StatusCode != http.StatusTooManyRequests {
@@ -280,6 +294,51 @@ func TestUpstreamUnreachable(t *testing.T) {
 		t.Errorf("status = %d, want 502", rec.Code)
 	}
 	logs.assertNoSecrets(t)
+}
+
+func TestUpstreamHeaderTimeout(t *testing.T) {
+	stall := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-stall }))
+	defer up.Close()
+	defer close(stall)
+	logs := &syncBuffer{}
+	p, err := New(up.URL, stubAuth{}, stubTokens{}, slog.New(slog.NewJSONHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.rp.Transport = newTransport(50 * time.Millisecond)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("{}"))
+	req.Header.Set("X-Api-Key", goodKey)
+	done := make(chan struct{})
+	go func() {
+		p.ServeHTTP(rec, req)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request still waiting on an upstream that never answers")
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", rec.Code)
+	}
+	logs.assertNoSecrets(t)
+}
+
+func TestTransportDefaults(t *testing.T) {
+	p, err := New("https://api.anthropic.com", stubAuth{}, stubTokens{}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := p.rp.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", p.rp.Transport)
+	}
+	if tr.ResponseHeaderTimeout != ResponseHeaderTimeout || tr.TLSHandshakeTimeout == 0 || tr.Proxy == nil || tr.DialContext == nil {
+		t.Errorf("transport = %+v, want header, TLS and dial bounds plus proxy from environment", tr)
+	}
 }
 
 func TestNewRejectsBadUpstream(t *testing.T) {
