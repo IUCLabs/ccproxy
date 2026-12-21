@@ -137,3 +137,18 @@ func TestSecondSignalKillsDrainingServer(t *testing.T) {
 		t.Errorf("server ended with %v, want it killed by the second SIGTERM", cmd.ProcessState)
 	}
 }
+
+func TestServeRejectsBadConfig(t *testing.T) {
+	for _, tc := range []struct{ name, env, value string }{
+		{"missing dev config", "DEV_CONFIG_FILE", "/nonexistent/dev.json"},
+		{"bad upstream", "UPSTREAM_URL", "not-a-url"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
+			t.Setenv(tc.env, tc.value)
+			if _, err := run(t.Context(), "serve"); err == nil {
+				t.Fatal("serve succeeded")
+			}
+		})
+	}
+}

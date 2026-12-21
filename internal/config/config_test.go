@@ -15,3 +15,16 @@ func TestLoadListenAddr(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadUpstreamAndDevConfig(t *testing.T) {
+	t.Setenv("UPSTREAM_URL", "")
+	t.Setenv("DEV_CONFIG_FILE", "")
+	if c := Load(); c.UpstreamURL != "https://api.anthropic.com" || c.DevConfigFile != "" {
+		t.Errorf("defaults = %+v", c)
+	}
+	t.Setenv("UPSTREAM_URL", "http://127.0.0.1:1")
+	t.Setenv("DEV_CONFIG_FILE", "/etc/ccproxy/dev.json")
+	if c := Load(); c.UpstreamURL != "http://127.0.0.1:1" || c.DevConfigFile != "/etc/ccproxy/dev.json" {
+		t.Errorf("overrides = %+v", c)
+	}
+}

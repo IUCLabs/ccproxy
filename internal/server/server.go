@@ -11,11 +11,22 @@ import (
 
 const shutdownTimeout = 10 * time.Second
 
-// Handler returns the ccproxy routes; any other path is a 404.
-func Handler() http.Handler {
+// APIRoutes are the Anthropic API routes served by the proxy.
+var APIRoutes = []string{
+	"POST /v1/messages",
+	"POST /v1/messages/count_tokens",
+	"GET /v1/models",
+}
+
+// Handler returns the ccproxy routes, sending APIRoutes to api; any other path
+// is a 404.
+func Handler(api http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", ok)
 	mux.HandleFunc("GET /readyz", ok)
+	for _, r := range APIRoutes {
+		mux.Handle(r, api)
+	}
 	return mux
 }
 
@@ -25,8 +36,8 @@ func ok(w http.ResponseWriter, _ *http.Request) {
 
 // Serve handles requests on ln until ctx is cancelled, then waits up to
 // shutdownTimeout for in-flight requests.
-func Serve(ctx context.Context, ln net.Listener) error {
-	return serve(ctx, ln, Handler())
+func Serve(ctx context.Context, ln net.Listener, api http.Handler) error {
+	return serve(ctx, ln, Handler(api))
 }
 
 func serve(ctx context.Context, ln net.Listener, h http.Handler) error {
