@@ -111,6 +111,9 @@ func newServeCmd() *cobra.Command {
 			}
 			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready}
 			return runServe(cmd.Context(), vc, db, func(ctx context.Context) error {
+				if db != nil {
+					defer newKeyReaper(db.purger, cfg.Reaper, log).start(ctx)()
+				}
 				return server.Serve(ctx, ln, api, opts)
 			})
 		},
