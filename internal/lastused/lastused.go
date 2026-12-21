@@ -5,6 +5,7 @@ package lastused
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -139,6 +140,9 @@ func (r *Recorder) flush(ctx context.Context, final bool) {
 	case err == nil:
 	case final:
 		r.log.Warn("key last-used updates lost at shutdown: final flush failed", "err", err, "keys", len(batch))
+	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+		r.log.Debug("key last-used flush interrupted; retrying next flush", "keys", len(batch))
+		r.requeue(batch)
 	default:
 		r.log.Warn("key last-used flush failed; retrying next flush", "err", err, "keys", len(batch))
 		r.requeue(batch)
@@ -173,9 +177,10 @@ func (r *Recorder) requeue(batch map[string]time.Time) {
 // Start flushes every Interval and once when ctx is done; the returned stop
 // flushes once more, so uses up to shutdown are kept, and waits for it. Both
 // shutdown flushes share one deadline, Timeout after ctx ends, except that the
-// last gets at least finalFloor; so stop returns by the later of that deadline
-// and finalFloor after it is called. The caller stops it before closing the
-// store.
+// last gets at least finalFloor; so, if the Toucher returns when its context
+// ends, stop returns by the later of that deadline and finalFloor after it is
+// called. Work the Toucher leaves behind, such as connections still closing,
+// is not waited for. The caller stops it before closing the store.
 func (r *Recorder) Start(ctx context.Context) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -194,6 +199,10 @@ func (r *Recorder) Start(ctx context.Context) (stop func()) {
 				cancel()
 				return
 			case <-t.C:
+				if ctx.Err() != nil {
+					// shutdown began; the flush on ctx.Done follows
+					continue
+				}
 				r.Flush(ctx)
 			}
 		}

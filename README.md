@@ -43,11 +43,13 @@ waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
 finish. Key last-used times are written once when the signal arrives and once
 more after the drain; both writes share a deadline 10 seconds after the
 signal, except that the write after the drain always gets at least 2 seconds.
-So with a database that does not answer, ccproxy exits at most 2 seconds after
-the later of the drain's end and 10 seconds after the signal, that is within
-`DRAIN_TIMEOUT` plus 12 seconds. A second signal ends it at once. In
-Kubernetes, set `terminationGracePeriodSeconds` to at least `DRAIN_TIMEOUT`
-plus 12 seconds, for example `DRAIN_TIMEOUT` plus 15 seconds.
+The database driver then takes up to 15 seconds more to close connections
+whose queries timed out. So with a database that does not answer, ccproxy
+exits at most 17 seconds after the later of the drain's end and 10 seconds
+after the signal, that is within `DRAIN_TIMEOUT` plus 27 seconds. A second
+signal ends it at once. In Kubernetes, set `terminationGracePeriodSeconds` to
+at least `DRAIN_TIMEOUT` plus 27 seconds, for example `DRAIN_TIMEOUT` plus 30
+seconds.
 
 ccproxy waits up to 10 minutes for the upstream's response headers, the same
 as Claude Code's default `API_TIMEOUT_MS`, which bounds each request attempt's
@@ -121,8 +123,9 @@ Each accepted request, cached or not, records when its key was last used in
 memory; every minute, when a shutdown signal arrives and once more after the
 drain, each replica writes the latest time per key to the store's
 `last_used_at` in one statement, so requests never wait on the database. A
-failed write is retried on the next flush; one after the drain is logged as lost. Each replica holds at most 100,000
-keys between flushes; uses of further keys are dropped and logged.
+failed write is retried on the next flush; one after the drain is logged as
+lost. Each replica holds at most 100,000 keys between flushes; uses of further
+keys are dropped and logged.
 
 ### Vault
 

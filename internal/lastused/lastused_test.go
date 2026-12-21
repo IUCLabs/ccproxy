@@ -396,3 +396,94 @@ func TestFinalFlushWithoutDatabaseReportsDrops(t *testing.T) {
 		}
 	})
 }
+
+// gatedToucher blocks its first TouchKeys until release closes or, with
+// onCtx, until its context ends; it records each call's context error on entry.
+type gatedToucher struct {
+	mu      sync.Mutex
+	release chan struct{}
+	onCtx   bool
+	batches []map[string]time.Time
+	entry   []error
+}
+
+func (g *gatedToucher) TouchKeys(ctx context.Context, used map[string]time.Time) error {
+	g.mu.Lock()
+	first := len(g.entry) == 0
+	g.entry = append(g.entry, ctx.Err())
+	g.mu.Unlock()
+	if first {
+		if g.onCtx {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		<-g.release
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.batches = append(g.batches, maps.Clone(used))
+	return nil
+}
+
+func TestPeriodicFlushCancelledByShutdownIsRetriedQuietly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &gatedToucher{onCtx: true}
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		r := New(func() Toucher { return g }, log, Options{Interval: time.Minute})
+		ctx, cancel := context.WithCancel(t.Context())
+		stop := r.Start(ctx)
+
+		r.Used("a", t0)
+		time.Sleep(time.Minute + time.Second)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if len(g.batches) != 1 || !g.batches[0]["a"].Equal(t0) {
+			t.Fatalf("batches = %v, want the interrupted batch written by the signal flush", g.batches)
+		}
+		stop()
+		if strings.Contains(buf.String(), "level=WARN") {
+			t.Errorf("log = %q, want no warning for a flush cut short by shutdown", buf.String())
+		}
+		if !strings.Contains(buf.String(), "flush interrupted") {
+			t.Errorf("log = %q, want the interruption logged at debug", buf.String())
+		}
+	})
+}
+
+func TestTickAfterShutdownSkipsPeriodicFlush(t *testing.T) {
+	// the ticker and ctx.Done are both ready, so run enough times that select
+	// picks the tick
+	for range 32 {
+		synctest.Test(t, func(t *testing.T) {
+			g := &gatedToucher{release: make(chan struct{})}
+			var buf bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&buf, nil))
+			r := New(func() Toucher { return g }, log, Options{Interval: time.Minute})
+			ctx, cancel := context.WithCancel(t.Context())
+			stop := r.Start(ctx)
+
+			r.Used("a", t0)
+			time.Sleep(time.Minute + time.Second)
+			synctest.Wait()
+			r.Used("b", t0)
+			cancel()
+			time.Sleep(time.Minute)
+			close(g.release)
+			synctest.Wait()
+			stop()
+			for i, err := range g.entry[1:] {
+				if err != nil {
+					t.Fatalf("flush %d began with context err %v, want no flush on the cancelled context", i+1, err)
+				}
+			}
+			if len(g.batches) != 2 || !g.batches[1]["b"].Equal(t0) {
+				t.Fatalf("batches = %v, want the signal flush to write b", g.batches)
+			}
+			if buf.Len() != 0 {
+				t.Errorf("log = %q, want nothing logged", buf.String())
+			}
+		})
+	}
+}
