@@ -27,7 +27,7 @@ var (
 	ErrNotFound = errors.New("vault: secret not found")
 	// ErrMissingField reports a secret without the expected non-empty string field.
 	ErrMissingField = errors.New("vault: secret field missing or empty")
-	// ErrDenied reports a 403 that a fresh login did not fix.
+	// ErrDenied reports a 403 that a fresh login did not fix, or a rejected login.
 	ErrDenied = errors.New("vault: permission denied")
 	// ErrUnavailable reports a transport error, a timeout, 429 or 5xx.
 	ErrUnavailable = errors.New("vault: unavailable")
@@ -41,9 +41,9 @@ const (
 	staleGrace = time.Hour
 	// unavailableBackoff is how long after a failed refresh the stale copy is served without asking Vault again.
 	unavailableBackoff = 30 * time.Second
-	// deniedTTL is how long a denied read is remembered.
+	// deniedTTL is how long a denied read or a rejected login is remembered.
 	deniedTTL = 30 * time.Second
-	// minReloginAge: a 403 for a younger token is a policy denial, not a stale token.
+	// minReloginAge is the least time between two re-logins triggered by a 403.
 	minReloginAge = 30 * time.Second
 	maxBackoff    = 30 * time.Second
 	// idleRefresh is the re-login interval for a token without a lease.
@@ -60,14 +60,19 @@ type Client struct {
 	now   func() time.Time
 
 	flight singleflight.Group
+	bg     sync.WaitGroup
 
 	mu        sync.Mutex
 	token     string
-	issuedAt  time.Time
 	refreshAt time.Time
 	expiresAt time.Time
 	ready     bool
 	cache     map[string]entry
+	// loginErr is the last rejected login, remembered until loginErrAt+deniedTTL.
+	loginErr   error
+	loginErrAt time.Time
+	// deniedReloginAt is when a 403 last triggered a re-login.
+	deniedReloginAt time.Time
 }
 
 // entry is a cached secret, or a denial when err is set.
@@ -173,7 +178,7 @@ func (c *Client) Run(ctx context.Context) {
 	backoff := time.Second
 	for {
 		wait := backoff
-		if _, err := c.relogin(ctx, ""); err != nil {
+		if _, err := c.relogin(ctx, "", true); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -227,16 +232,17 @@ func (c *Client) cached(ctx context.Context, path string, fields ...string) ([]s
 			}
 		case now.Sub(e.fetched) < c.cfg.CacheTTL:
 			return e.values, nil
-		case !e.failedAt.IsZero() && now.Sub(e.failedAt) < unavailableBackoff && c.servable(e, now):
+		case !e.failedAt.IsZero() && c.servable(e, now):
+			if now.Sub(e.failedAt) >= unavailableBackoff {
+				c.bg.Add(1)
+				ch := c.refreshFlight(ctx, path, fields)
+				go func() { <-ch; c.bg.Done() }()
+			}
 			return e.values, nil
 		}
 	}
 
-	ch := c.flight.DoChan(path, func() (any, error) {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
-		defer cancel()
-		return c.refresh(rctx, path, fields)
-	})
+	ch := c.refreshFlight(ctx, path, fields)
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -246,6 +252,16 @@ func (c *Client) cached(ctx context.Context, path string, fields ...string) ([]s
 		}
 		return res.Val.([]string), nil
 	}
+}
+
+// refreshFlight runs at most one refresh per path, bounded by RequestTimeout
+// and not by the caller's ctx.
+func (c *Client) refreshFlight(ctx context.Context, path string, fields []string) <-chan singleflight.Result {
+	return c.flight.DoChan(path, func() (any, error) {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
+		defer cancel()
+		return c.refresh(rctx, path, fields)
+	})
 }
 
 func (c *Client) servable(e entry, now time.Time) bool {
@@ -303,11 +319,11 @@ func (c *Client) readFields(ctx context.Context, path string, fields []string) (
 	return out, nil
 }
 
-// read retries once with a fresh login when Vault answers 403, unless the
-// token is too young to be the cause.
+// read retries once when Vault answers 403: with a newer token if another
+// caller replaced it, else with a fresh login, at most one per minReloginAge.
 func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error) {
 	for attempt := 0; ; attempt++ {
-		used, issued, err := c.ensureToken(ctx)
+		used, err := c.ensureToken(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -316,35 +332,52 @@ func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error
 			return secret, nil
 		}
 		err = classify(err)
-		if !errors.Is(err, ErrDenied) || attempt > 0 || c.now().Sub(issued) < minReloginAge {
+		if !errors.Is(err, ErrDenied) || attempt > 0 || !c.allowDeniedRelogin(used) {
 			return nil, err
 		}
-		if _, err := c.relogin(ctx, used); err != nil {
+		if _, err := c.relogin(ctx, used, false); err != nil {
 			return nil, err
 		}
 	}
 }
 
-func (c *Client) ensureToken(ctx context.Context) (string, time.Time, error) {
+// allowDeniedRelogin reports whether a 403 on token used may be retried.
+func (c *Client) allowDeniedRelogin(used string) bool {
 	c.mu.Lock()
-	tok, exp, issued := c.token, c.expiresAt, c.issuedAt
+	defer c.mu.Unlock()
+	if c.token != used {
+		return true
+	}
+	now := c.now()
+	if !c.deniedReloginAt.IsZero() && now.Sub(c.deniedReloginAt) < minReloginAge {
+		return false
+	}
+	c.deniedReloginAt = now
+	return true
+}
+
+func (c *Client) ensureToken(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	tok, exp := c.token, c.expiresAt
 	c.mu.Unlock()
 	if tok != "" && (exp.IsZero() || c.now().Before(exp)) {
-		return tok, issued, nil
+		return tok, nil
 	}
-	tok, err := c.relogin(ctx, tok)
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	c.mu.Lock()
-	issued = c.issuedAt
-	c.mu.Unlock()
-	return tok, issued, nil
+	return c.relogin(ctx, tok, false)
 }
 
 // relogin logs in unless another caller already replaced the token stale.
-// An empty stale always logs in.
-func (c *Client) relogin(ctx context.Context, stale string) (string, error) {
+// An empty stale always logs in. Unless force is set, a login rejected within
+// deniedTTL is not retried; Run forces its logins and so paces the retries.
+func (c *Client) relogin(ctx context.Context, stale string, force bool) (string, error) {
+	if !force {
+		c.mu.Lock()
+		lerr, at := c.loginErr, c.loginErrAt
+		c.mu.Unlock()
+		if lerr != nil && c.now().Sub(at) < deniedTTL {
+			return "", lerr
+		}
+	}
 	ch := c.flight.DoChan("\x00login", func() (any, error) {
 		c.mu.Lock()
 		tok := c.token
@@ -382,7 +415,13 @@ func (c *Client) doLogin(ctx context.Context) (string, error) {
 		"jwt":  j,
 	})
 	if err != nil {
-		return "", fmt.Errorf("vault login: %w", loginError(err))
+		err = fmt.Errorf("vault login: %w", loginError(err))
+		if errors.Is(err, ErrDenied) {
+			c.mu.Lock()
+			c.loginErr, c.loginErrAt = err, c.now()
+			c.mu.Unlock()
+		}
+		return "", err
 	}
 	if secret == nil || secret.Auth == nil || secret.Auth.ClientToken == "" {
 		return "", errors.New("vault login: response has no client token")
@@ -392,7 +431,7 @@ func (c *Client) doLogin(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.token = secret.Auth.ClientToken
-	c.issuedAt = issued
+	c.loginErr = nil
 	c.api.SetToken(c.token)
 	c.ready = true
 	if lease <= 0 {
@@ -435,7 +474,8 @@ func classify(err error) error {
 }
 
 // loginError keeps Vault's error messages, which name the failed check (role,
-// audience, service account) but never echo the JWT.
+// audience, service account) but never echo the JWT. Any other answer is a
+// rejected login.
 func loginError(err error) error {
 	var re *vaultapi.ResponseError
 	if !errors.As(err, &re) {
@@ -445,5 +485,5 @@ func loginError(err error) error {
 	if re.StatusCode == http.StatusTooManyRequests || re.StatusCode >= 500 {
 		return fmt.Errorf("%w: %s", ErrUnavailable, msg)
 	}
-	return errors.New(msg)
+	return fmt.Errorf("%w: %s", ErrDenied, msg)
 }

@@ -45,7 +45,7 @@ type Vault struct {
 	CacheTTL          time.Duration
 	// RequestTimeout bounds each login and each secret read, retries included.
 	RequestTimeout time.Duration
-	// AllowInsecureHTTP permits an http:// VAULT_ADDR.
+	// AllowInsecureHTTP permits an http:// VAULT_ADDR and VAULT_SKIP_VERIFY=true.
 	AllowInsecureHTTP bool
 }
 

@@ -109,7 +109,11 @@ func (f *fakeVault) serveLogin(w http.ResponseWriter, r *http.Request) {
 		if status == 0 {
 			status = http.StatusInternalServerError
 		}
-		writeJSON(w, status, map[string]any{"errors": []string{"unavailable"}})
+		msg := "unavailable"
+		if status < 500 && status != http.StatusTooManyRequests {
+			msg = "permission denied"
+		}
+		writeJSON(w, status, map[string]any{"errors": []string{msg}})
 		return
 	}
 	tok := fmt.Sprintf("hvs.token-%d", f.logins)
@@ -676,6 +680,7 @@ func TestStaleServedWithoutRereadDuringBackoff(t *testing.T) {
 	if _, err := c.Token(t.Context(), testName); err != nil {
 		t.Fatal(err)
 	}
+	c.bg.Wait()
 	if _, reads := f.counts(); reads != 3 {
 		t.Errorf("reads after the back-off = %d, want 3", reads)
 	}
@@ -684,6 +689,7 @@ func TestStaleServedWithoutRereadDuringBackoff(t *testing.T) {
 	if _, err := c.Token(t.Context(), testName); err != nil {
 		t.Fatal(err)
 	}
+	c.bg.Wait()
 	if _, reads := f.counts(); reads != 4 {
 		t.Errorf("reads after recovery = %d, want 4", reads)
 	}
@@ -740,21 +746,183 @@ func TestDeniedReadIsCachedWithoutLoginStorm(t *testing.T) {
 			t.Fatalf("err = %v, want ErrDenied", err)
 		}
 	}
-	if logins, reads := f.counts(); logins != 1 || reads != 1 {
-		t.Errorf("logins, reads = %d, %d, want 1, 1", logins, reads)
+	if logins, reads := f.counts(); logins != 2 || reads != 2 {
+		t.Errorf("logins, reads = %d, %d, want 2, 2: one re-login for the first 403", logins, reads)
 	}
 
 	clk.advance(deniedTTL)
 	if _, err := c.Token(t.Context(), testName); !errors.Is(err, ErrDenied) {
 		t.Fatalf("err = %v, want ErrDenied", err)
 	}
-	if logins, reads := f.counts(); logins != 2 || reads != 3 {
-		t.Errorf("after the denial expires: logins, reads = %d, %d, want 2, 3", logins, reads)
+	if logins, reads := f.counts(); logins != 3 || reads != 4 {
+		t.Errorf("after the denial expires: logins, reads = %d, %d, want 3, 4", logins, reads)
 	}
 
 	f.set(func(f *fakeVault) { f.denyAll = false })
 	clk.advance(deniedTTL)
 	if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
 		t.Fatalf("Token() after the policy is fixed = %q, %v", got, err)
+	}
+}
+
+func TestDeniedLoginIsRememberedClientWide(t *testing.T) {
+	f, c, clk := setup(t)
+	names := []string{testName, "other@example.com", "third@example.com"}
+	for _, n := range names {
+		f.put(n, map[string]any{"oauth_token": setupTok})
+	}
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	// past the token's expiry, so the next read needs a login
+	clk.advance(10 * time.Minute)
+	f.set(func(f *fakeVault) { f.loginFail, f.loginStatus = 100, http.StatusForbidden })
+	for i := range 6 {
+		_, err := c.Token(t.Context(), names[i%len(names)])
+		if !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "HTTP 403: permission denied") {
+			t.Fatalf("err = %v, want ErrDenied keeping Vault's message", err)
+		}
+		assertNoLeak(t, err.Error())
+	}
+	if logins, _ := f.counts(); logins != 2 {
+		t.Errorf("logins = %d, want 2: the first, then one denied", logins)
+	}
+
+	clk.advance(deniedTTL)
+	if _, err := c.Token(t.Context(), "fourth@example.com"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("err = %v, want ErrDenied", err)
+	}
+	if logins, _ := f.counts(); logins != 3 {
+		t.Errorf("logins after deniedTTL = %d, want 3", logins)
+	}
+
+	f.set(func(f *fakeVault) { f.loginFail = 0 })
+	clk.advance(deniedTTL)
+	if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
+		t.Fatalf("Token() after the role is fixed = %q, %v", got, err)
+	}
+}
+
+func TestRunRetriesDeniedLogin(t *testing.T) {
+	isolateEnv(t)
+	f, srv := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.loginFail, f.loginStatus = 1, http.StatusForbidden })
+	c, err := New(testConfig(t, srv.URL), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for c.Ready() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("Run did not retry a denied login within 10s")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestReloginWhenYoungTokenRevoked(t *testing.T) {
+	f, c, clk := setup(t)
+	c.cfg.CacheTTL = 10 * time.Second
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeVault) { f.tokens = map[string]bool{} })
+	clk.advance(11 * time.Second)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatalf("Token() after a revocation 11s into the token's life = %v", err)
+	}
+	if logins, reads := f.counts(); logins != 2 || reads != 3 {
+		t.Errorf("logins, reads = %d, %d, want 2, 3", logins, reads)
+	}
+}
+
+func TestPolicyDenialCannotStormLogins(t *testing.T) {
+	f, c, clk := setup(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	if _, err := c.Token(t.Context(), "seed@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	clk.advance(time.Hour)
+	f.set(func(f *fakeVault) { f.denyAll = true })
+	for i := range 10 {
+		if _, err := c.Token(t.Context(), fmt.Sprintf("n%d@example.com", i)); !errors.Is(err, ErrDenied) {
+			t.Fatalf("err = %v, want ErrDenied", err)
+		}
+		clk.advance(time.Second)
+	}
+	if logins, _ := f.counts(); logins != 2 {
+		t.Errorf("logins = %d, want 2: the first, then one re-login for the first 403", logins)
+	}
+	clk.advance(minReloginAge)
+	if _, err := c.Token(t.Context(), "late@example.com"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("err = %v, want ErrDenied", err)
+	}
+	if logins, _ := f.counts(); logins != 3 {
+		t.Errorf("logins after the rate limit = %d, want 3", logins)
+	}
+}
+
+func TestStaleServedAtOnceWhileRefreshHangs(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	var hang atomic.Bool
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hang.Load() && r.Method == http.MethodGet {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cfg := testConfig(t, srv.URL)
+	cfg.RequestTimeout = time.Minute
+	c, clk := newClient(t, cfg, nil)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(6 * time.Minute)
+	f.set(func(f *fakeVault) { f.kvStatus = http.StatusServiceUnavailable })
+	if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
+		t.Fatalf("Token() = %q, %v; want the cached token", got, err)
+	}
+
+	hang.Store(true)
+	clk.advance(unavailableBackoff)
+	done := make(chan error, 1)
+	go func() {
+		got, err := c.Token(t.Context(), testName)
+		if err == nil && got != setupTok {
+			err = fmt.Errorf("got %q", got)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Token() = %v, want the cached token", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Token() waited on a hung refresh despite a servable cached copy")
+		close(release)
+		<-done
+		return
+	}
+	close(release)
+	c.bg.Wait()
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2 reaching the fake", reads)
 	}
 }
