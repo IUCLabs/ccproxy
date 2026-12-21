@@ -228,6 +228,41 @@ func TestDBOpenerReadyPing(t *testing.T) {
 	}
 }
 
+func TestDBOpenerReadyLogsPingStateChanges(t *testing.T) {
+	const password = "s3cr/et@pw"
+	s := &fakeStore{}
+	creds := &fakeCreds{creds: vaultCreds(t, "ccproxy", password)}
+	open := func(context.Context, string, *slog.Logger) (dbStore, error) { return s, nil }
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	o := newDBOpener(openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, log), log)
+	o.Run(t.Context())
+	defer o.Close()
+
+	s.pingErr = errors.New("ping failed for password " + password)
+	for range 3 {
+		if err := o.Ready(); !errors.Is(err, errDBUnreachable) {
+			t.Fatalf("Ready() = %v, want errDBUnreachable", err)
+		}
+	}
+	s.pingErr = nil
+	for range 3 {
+		if err := o.Ready(); err != nil {
+			t.Fatalf("Ready() = %v, want nil", err)
+		}
+	}
+	out := buf.String()
+	if n := strings.Count(out, "database ping failed"); n != 1 {
+		t.Errorf("ping failure logged %d times, want once: %s", n, out)
+	}
+	if n := strings.Count(out, "database ping recovered"); n != 1 {
+		t.Errorf("ping recovery logged %d times, want once: %s", n, out)
+	}
+	if strings.Contains(out, password) || !strings.Contains(out, "[redacted]") {
+		t.Errorf("ping failure log not redacted: %s", out)
+	}
+}
+
 func TestReadiness(t *testing.T) {
 	errVault := errors.New("vault not ready")
 	errDB := errors.New("db not ready")

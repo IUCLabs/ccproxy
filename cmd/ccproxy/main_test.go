@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +17,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/ccproxy/internal/server"
 )
 
 const runMainEnv = "CCPROXY_TEST_RUN_MAIN"
@@ -33,13 +37,35 @@ func TestMain(m *testing.M) {
 }
 
 func run(ctx context.Context, args ...string) (string, error) {
-	var out bytes.Buffer
-	root := newRootCmd()
-	root.SetOut(&out)
-	root.SetErr(&out)
-	root.SetArgs(args)
-	err := root.ExecuteContext(ctx)
+	var out syncBuffer
+	err := runTo(ctx, &out, args...)
 	return out.String(), err
+}
+
+func runTo(ctx context.Context, out io.Writer, args ...string) error {
+	root := newRootCmd()
+	root.SetOut(out)
+	root.SetErr(out)
+	root.SetArgs(args)
+	return root.ExecuteContext(ctx)
+}
+
+// syncBuffer is a bytes.Buffer safe to read while the server writes to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestVersionFlag(t *testing.T) {
@@ -188,8 +214,41 @@ func TestServeRejectsDBWithoutVault(t *testing.T) {
 	t.Setenv("VAULT_ADDR", "")
 	t.Setenv("DB_HOST", "db.example.com")
 	t.Setenv("DB_NAME", "ccproxy")
-	if _, err := run(t.Context(), "serve"); err == nil || !strings.Contains(err.Error(), "VAULT_ADDR") {
-		t.Fatalf("serve err = %v, want a VAULT_ADDR error", err)
+	const want = "DB_HOST is set but VAULT_ADDR is not"
+	if _, err := run(t.Context(), "serve"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("serve err = %v, want the config error %q", err, want)
+	}
+}
+
+func TestRunServeStopsOpenerWhenServeFails(t *testing.T) {
+	var attempts atomic.Int32
+	db := newDBOpener(func(context.Context) (dbStore, error) {
+		attempts.Add(1)
+		return nil, errors.New("connection refused")
+	}, slog.New(slog.DiscardHandler))
+	db.minBackoff, db.maxBackoff = time.Hour, time.Hour
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- runServe(t.Context(), nil, db, func(ctx context.Context) error {
+			for attempts.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			return server.Serve(ctx, ln, http.NotFoundHandler(), server.Options{})
+		})
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("runServe returned nil, want the listener error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runServe hung after serve failed while the database was retrying")
 	}
 }
 
@@ -360,12 +419,8 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	var out string
-	go func() {
-		var err error
-		out, err = run(ctx, "serve")
-		done <- err
-	}()
+	var out syncBuffer
+	go func() { done <- runTo(ctx, &out, "serve") }()
 
 	get := func(path string) (int, string) {
 		resp, err := http.Get("http://" + addr + path)
@@ -377,11 +432,11 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 		return resp.StatusCode, string(body)
 	}
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if code, _ := get("/healthz"); code == http.StatusOK && dbReads.Load() > 0 {
+		if code, _ := get("/healthz"); code == http.StatusOK && dbReads.Load() > 0 && strings.Contains(out.String(), "database open failed") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("healthz not 200 or database credentials not read within 10s of start")
+			t.Fatal("healthz not 200 or database open failure not logged within 10s of start")
 		}
 	}
 	if code, body := get("/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(body, "database") {
@@ -397,7 +452,7 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve did not stop while the database was down")
 	}
-	if !strings.Contains(out, "database open failed") || strings.Contains(out, "example-password") {
-		t.Errorf("log lacks the open failure or holds the password: %s", out)
+	if strings.Contains(out.String(), "example-password") {
+		t.Errorf("log holds the password: %s", out.String())
 	}
 }

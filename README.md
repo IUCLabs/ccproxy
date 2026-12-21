@@ -78,6 +78,7 @@ does not restart the process. Each retry asks for the credentials again, so a
 password rotated during an outage is used once `VAULT_CACHE_TTL` expires. A
 password rotated in Vault is not picked up by an already open pool; restart
 ccproxy after rotating it.
+Each attempt, migrations included, is cut off after 2 minutes and retried.
 
 ### Vault
 

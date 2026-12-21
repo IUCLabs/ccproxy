@@ -68,8 +68,21 @@ func openDBAttempt(cfg config.DB, creds dbCredentials, open func(context.Context
 		if err != nil {
 			return nil, errors.New(redact(err, c.Password()))
 		}
-		return s, nil
+		return redactingStore{dbStore: s, password: c.Password()}, nil
 	}
+}
+
+// redactingStore strips the password it was opened with from ping errors.
+type redactingStore struct {
+	dbStore
+	password string
+}
+
+func (s redactingStore) Ping(ctx context.Context) error {
+	if err := s.dbStore.Ping(ctx); err != nil {
+		return errors.New(redact(err, s.password))
+	}
+	return nil
 }
 
 func openStore(ctx context.Context, dsn string, log *slog.Logger) (dbStore, error) {
@@ -93,8 +106,9 @@ type dbOpener struct {
 
 	done chan struct{}
 
-	mu    sync.Mutex
-	store dbStore
+	mu          sync.Mutex
+	store       dbStore
+	pingFailing bool
 }
 
 func newDBOpener(open func(context.Context) (dbStore, error), log *slog.Logger) *dbOpener {
@@ -147,7 +161,8 @@ func (o *dbOpener) Run(ctx context.Context) {
 	}
 }
 
-// Ready reports whether the store is open and answers a ping.
+// Ready reports whether the store is open and answers a ping. It logs only
+// when the ping starts or stops failing, not on every probe.
 func (o *dbOpener) Ready() error {
 	o.mu.Lock()
 	s := o.store
@@ -157,9 +172,19 @@ func (o *dbOpener) Ready() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), o.pingTimeout)
 	defer cancel()
-	if err := s.Ping(ctx); err != nil {
-		o.log.Warn("database ping failed", "err", err)
+	err := s.Ping(ctx)
+	o.mu.Lock()
+	changed := o.pingFailing != (err != nil)
+	o.pingFailing = err != nil
+	o.mu.Unlock()
+	if err != nil {
+		if changed {
+			o.log.Warn("database ping failed", "err", err)
+		}
 		return errDBUnreachable
+	}
+	if changed {
+		o.log.Info("database ping recovered")
 	}
 	return nil
 }
