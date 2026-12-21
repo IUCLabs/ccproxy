@@ -183,15 +183,14 @@ func (s *Store) DeleteRole(ctx context.Context, name string) error {
 	if err := tx.QueryRow(ctx, `SELECT name FROM roles WHERE name = $1 FOR UPDATE`, name).Scan(&found); err != nil {
 		return mapErr(err)
 	}
-	if _, err := tx.Exec(ctx, `SELECT id FROM keys WHERE role = $1 ORDER BY id FOR UPDATE`, name); err != nil {
+	if _, err := tx.Exec(ctx, `
+SELECT count(*) FROM (
+    SELECT id FROM keys WHERE role = $1 ORDER BY id FOR UPDATE
+) locked`, name); err != nil {
 		return mapErr(err)
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM roles WHERE name = $1`, name)
-	if err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM roles WHERE name = $1`, name); err != nil {
 		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
 	}
 	return mapErr(tx.Commit(ctx))
 }
