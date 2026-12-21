@@ -14,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/IUCLabs/ccproxy/internal/config"
+	"github.com/IUCLabs/ccproxy/internal/devconfig"
+	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/server"
 )
 
@@ -51,12 +53,27 @@ func newServeCmd() *cobra.Command {
 			log := slog.New(slog.NewJSONHandler(cmd.OutOrStdout(), nil))
 			cfg := config.Load()
 
+			keys := &devconfig.Static{}
+			if cfg.DevConfigFile != "" {
+				var err error
+				if keys, err = devconfig.Load(cfg.DevConfigFile); err != nil {
+					return fmt.Errorf("dev config: %w", err)
+				}
+			}
+			api, err := proxy.New(cfg.UpstreamURL, keys, keys, log)
+			if err != nil {
+				return err
+			}
+
 			ln, err := net.Listen("tcp", cfg.ListenAddr)
 			if err != nil {
 				return fmt.Errorf("listen: %w", err)
 			}
 			log.Info("ccproxy listening", "version", version, "addr", ln.Addr().String())
-			return server.Serve(cmd.Context(), ln)
+			if cfg.DevConfigFile == "" {
+				log.Warn("DEV_CONFIG_FILE not set; every API request will be rejected")
+			}
+			return server.Serve(cmd.Context(), ln, api)
 		},
 	}
 }

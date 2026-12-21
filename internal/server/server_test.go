@@ -10,6 +10,8 @@ import (
 )
 
 func TestHandlerRoutes(t *testing.T) {
+	const proxied = http.StatusTeapot
+	api := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(proxied) })
 	for _, tc := range []struct {
 		method, path string
 		want         int
@@ -18,11 +20,20 @@ func TestHandlerRoutes(t *testing.T) {
 		{http.MethodGet, "/readyz", http.StatusOK},
 		{http.MethodPost, "/healthz", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/", http.StatusNotFound},
-		{http.MethodPost, "/v1/messages", http.StatusNotFound},
+		{http.MethodPost, "/v1/messages", proxied},
+		{http.MethodPost, "/v1/messages?beta=true", proxied},
+		{http.MethodPost, "/v1/messages/count_tokens", proxied},
+		{http.MethodGet, "/v1/models", proxied},
+		{http.MethodGet, "/v1/messages", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/messages/", http.StatusNotFound},
+		{http.MethodPost, "/v1/messages/batches", http.StatusNotFound},
+		{http.MethodPost, "/v1/complete", http.StatusNotFound},
+		{http.MethodGet, "/v1/models/some-model", http.StatusNotFound},
+		{http.MethodPost, "/ccproxy/v1/keys", http.StatusNotFound},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			Handler(api).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 			if rec.Code != tc.want {
 				t.Errorf("status = %d, want %d", rec.Code, tc.want)
 			}
@@ -87,7 +98,7 @@ func TestServeFinishesInFlightRequestOnShutdown(t *testing.T) {
 func TestServeReturnsListenerError(t *testing.T) {
 	ln := listen(t)
 	_ = ln.Close()
-	if err := Serve(t.Context(), ln); err == nil {
+	if err := Serve(t.Context(), ln, http.NotFoundHandler()); err == nil {
 		t.Fatal("Serve succeeded on a closed listener")
 	}
 }
