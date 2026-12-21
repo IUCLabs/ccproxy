@@ -249,6 +249,11 @@ type Credentials struct {
 	password *string
 }
 
+// NewCredentials returns Credentials holding username and password.
+func NewCredentials(username, password string) Credentials {
+	return Credentials{Username: username, password: &password}
+}
+
 // Password returns the password.
 func (c Credentials) Password() string {
 	if c.password == nil {

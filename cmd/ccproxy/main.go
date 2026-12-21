@@ -79,15 +79,19 @@ func newServeCmd() *cobra.Command {
 			} else if cfg.DevConfigFile != "" && !keys.HasToken() {
 				return errors.New("dev config: subscription.oauth_token is required unless VAULT_ADDR is set")
 			}
-			ready := func() error {
-				if cfg.DevConfigFile == "" {
-					return errNoKeySource
-				}
-				if vc != nil {
-					return vc.Ready()
-				}
-				return nil
+			var vaultReady, dbReady func() error
+			if vc != nil {
+				vaultReady = vc.Ready
 			}
+			var db *dbOpener
+			if cfg.DB.Enabled() {
+				if vc == nil {
+					return errors.New("DB_HOST requires VAULT_ADDR")
+				}
+				db = newDBOpener(openDBAttempt(cfg.DB, vc, openStore, log), log)
+				dbReady = db.Ready
+			}
+			ready := readiness(cfg.DevConfigFile != "", vaultReady, dbReady)
 			api, err := proxy.New(cfg.UpstreamURL, keys, tokens, log)
 			if err != nil {
 				return err
@@ -103,6 +107,10 @@ func newServeCmd() *cobra.Command {
 			}
 			if vc != nil {
 				go vc.Run(cmd.Context())
+			}
+			if db != nil {
+				go db.Run(cmd.Context())
+				defer db.Close()
 			}
 			return server.Serve(cmd.Context(), ln, api, server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready})
 		},

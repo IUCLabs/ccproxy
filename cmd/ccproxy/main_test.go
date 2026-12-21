@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -182,6 +183,16 @@ func TestServeRejectsBadConfig(t *testing.T) {
 	}
 }
 
+func TestServeRejectsDBWithoutVault(t *testing.T) {
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
+	t.Setenv("VAULT_ADDR", "")
+	t.Setenv("DB_HOST", "db.example.com")
+	t.Setenv("DB_NAME", "ccproxy")
+	if _, err := run(t.Context(), "serve"); err == nil || !strings.Contains(err.Error(), "VAULT_ADDR") {
+		t.Fatalf("serve err = %v, want a VAULT_ADDR error", err)
+	}
+}
+
 func TestServeRequiresDevTokenWithoutVault(t *testing.T) {
 	dev := filepath.Join(t.TempDir(), "dev.json")
 	content := `{"subscription":{"name":"user@example.com"},"key_sha256":["` + strings.Repeat("0", 64) + `"]}`
@@ -298,5 +309,95 @@ func TestServeRejectsDevTokenWithVault(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "sk-ant-oat01-example") || strings.Contains(err.Error(), "user@example.com") {
 		t.Errorf("error %q leaks the dev config", err)
+	}
+}
+
+func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
+	var dbReads atomic.Int32
+	vaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/auth/kubernetes/login":
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"vault-token","lease_duration":600}}`)
+		case r.URL.Path == "/v1/kv/data/service/ccproxy/postgres" && r.Header.Get("X-Vault-Token") == "vault-token":
+			dbReads.Add(1)
+			_, _ = io.WriteString(w, `{"data":{"data":{"username":"ccproxy","password":"example-password"}}}`)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"errors":["permission denied"]}`)
+		}
+	}))
+	defer vaultSrv.Close()
+
+	dir := t.TempDir()
+	dev := filepath.Join(dir, "dev.json")
+	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com"},"key_sha256":["`+strings.Repeat("0", 64)+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jwt := filepath.Join(dir, "jwt")
+	if err := os.WriteFile(jwt, []byte("example-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	free := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		return ln.Addr().String()
+	}
+	addr := free()
+	_, dbPort, _ := net.SplitHostPort(free())
+	for k, v := range map[string]string{
+		"LISTEN_ADDR": addr, "DEV_CONFIG_FILE": dev,
+		"VAULT_ADDR": vaultSrv.URL, "VAULT_ALLOW_INSECURE_HTTP": "true", "VAULT_K8S_TOKEN_PATH": jwt, "VAULT_TOKEN": "", "VAULT_NAMESPACE": "",
+		"VAULT_MAX_RETRIES": "0", "VAULT_AGENT_ADDR": "", "VAULT_CACERT": "", "VAULT_K8S_MOUNT": "",
+		"VAULT_DB_CREDENTIALS_PATH": "service/ccproxy/postgres",
+		"DB_HOST":                   "127.0.0.1", "DB_PORT": dbPort, "DB_NAME": "ccproxy", "DB_SSLMODE": "disable",
+	} {
+		t.Setenv(k, v)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	var out string
+	go func() {
+		var err error
+		out, err = run(ctx, "serve")
+		done <- err
+	}()
+
+	get := func(path string) (int, string) {
+		resp, err := http.Get("http://" + addr + path)
+		if err != nil {
+			return 0, err.Error()
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(body)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if code, _ := get("/healthz"); code == http.StatusOK && dbReads.Load() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("healthz not 200 or database credentials not read within 10s of start")
+		}
+	}
+	if code, body := get("/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(body, "database") {
+		t.Errorf("readyz = %d %q, want 503 naming the database", code, body)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop while the database was down")
+	}
+	if !strings.Contains(out, "database open failed") || strings.Contains(out, "example-password") {
+		t.Errorf("log lacks the open failure or holds the password: %s", out)
 	}
 }

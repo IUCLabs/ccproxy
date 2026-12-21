@@ -20,6 +20,18 @@ const (
 	DefaultVaultRequestTimeout    = 10 * time.Second
 )
 
+// Postgres defaults. verify-full checks the server certificate and host name;
+// point PGSSLROOTCERT at a private CA.
+const (
+	DefaultDBPort    = 5432
+	DefaultDBSSLMode = "verify-full"
+)
+
+// sslModes are the libpq sslmode values.
+var sslModes = map[string]bool{
+	"disable": true, "allow": true, "prefer": true, "require": true, "verify-ca": true, "verify-full": true,
+}
+
 // DefaultDrainTimeout reuses Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
 const DefaultDrainTimeout = 10 * time.Minute
 
@@ -31,7 +43,20 @@ type Config struct {
 	// DrainTimeout bounds how long shutdown waits for requests in flight.
 	DrainTimeout time.Duration
 	Vault        Vault
+	DB           DB
 }
+
+// DB configures the Postgres store; an empty Host disables it. The username
+// and password come from Vault.
+type DB struct {
+	Host    string
+	Port    int
+	Name    string
+	SSLMode string
+}
+
+// Enabled reports whether the Postgres store is configured.
+func (d DB) Enabled() bool { return d.Host != "" }
 
 // Vault configures ccproxy's own Vault access; an empty Addr disables it.
 type Vault struct {
@@ -69,6 +94,12 @@ func Load() (Config, error) {
 			CacheTTL:          DefaultVaultCacheTTL,
 			RequestTimeout:    DefaultVaultRequestTimeout,
 		},
+		DB: DB{
+			Host:    os.Getenv("DB_HOST"),
+			Port:    DefaultDBPort,
+			Name:    os.Getenv("DB_NAME"),
+			SSLMode: getenv("DB_SSLMODE", DefaultDBSSLMode),
+		},
 	}
 	if v := os.Getenv("DRAIN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -96,7 +127,36 @@ func Load() (Config, error) {
 		}
 		c.Vault.RequestTimeout = d
 	}
+	if err := c.loadDB(); err != nil {
+		return Config{}, err
+	}
 	return c, nil
+}
+
+func (c *Config) loadDB() error {
+	if v := os.Getenv("DB_PORT"); v != "" {
+		p, err := strconv.Atoi(v)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("DB_PORT %q: want a port between 1 and 65535", v)
+		}
+		c.DB.Port = p
+	}
+	if !sslModes[c.DB.SSLMode] {
+		return fmt.Errorf("DB_SSLMODE %q: want disable, allow, prefer, require, verify-ca or verify-full", c.DB.SSLMode)
+	}
+	if !c.DB.Enabled() {
+		return nil
+	}
+	if c.DB.Name == "" {
+		return errors.New("DB_NAME is required when DB_HOST is set")
+	}
+	if c.Vault.Addr == "" {
+		return errors.New("DB_HOST is set but VAULT_ADDR is not: database credentials come from Vault")
+	}
+	if c.Vault.DBCredentialsPath == "" {
+		return errors.New("DB_HOST is set but VAULT_DB_CREDENTIALS_PATH is not: database credentials come from Vault")
+	}
+	return nil
 }
 
 func getenv(key, def string) string {
