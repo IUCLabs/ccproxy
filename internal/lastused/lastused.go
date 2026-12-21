@@ -140,7 +140,7 @@ func (r *Recorder) flush(ctx context.Context, final bool) {
 	case err == nil:
 	case final:
 		r.log.Warn("key last-used updates lost at shutdown: final flush failed", "err", err, "keys", len(batch))
-	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+	case errors.Is(ctx.Err(), context.Canceled):
 		r.log.Debug("key last-used flush interrupted; retrying next flush", "keys", len(batch))
 		r.requeue(batch)
 	default:

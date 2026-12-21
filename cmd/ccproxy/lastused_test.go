@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IUCLabs/ccproxy/internal/lastused"
 	"github.com/IUCLabs/ccproxy/internal/vault"
 )
 
@@ -58,5 +59,27 @@ func TestDBOpenerTouchSignalsAuthFailure(t *testing.T) {
 	case <-o.authFailed:
 	default:
 		t.Error("a touch refused for its credentials did not signal a reopen")
+	}
+}
+
+func TestRecorderQuietOnRedactedCancellation(t *testing.T) {
+	inner := &fakeToucherStore{err: redactErr(context.Canceled, "")}
+	o := newDBOpener(nil, discardLog())
+	o.store = redactingStore{dbStore: inner}
+	log, buf := bufLog()
+	r := lastused.New(o.toucher, log, lastused.Options{})
+	r.Used("k1", reaperNow)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r.Flush(ctx)
+	if strings.Contains(buf.String(), "level=WARN") {
+		t.Errorf("a flush cut short by shutdown logged a warning:\n%s", buf)
+	}
+
+	inner.err, inner.used = nil, nil
+	r.Flush(t.Context())
+	if !inner.used["k1"].Equal(reaperNow) {
+		t.Errorf("store got %v after retry, want the requeued batch", inner.used)
 	}
 }
