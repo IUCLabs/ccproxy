@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    uses: IUCLabs/workflows/.github/workflows/pre-commit.yml@v0.2.0
+    permissions:
+      contents: read
+    with:
+      go_version_file: go.mod
+
+  actions:
+    uses: IUCLabs/workflows/.github/workflows/actions.yml@v0.2.0
+    permissions:
+      contents: read
+
+  go:
+    uses: IUCLabs/workflows/.github/workflows/go-ci.yml@v0.2.0
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      golangci_lint_version: v2.15.0
+
+  image:
+    uses: IUCLabs/workflows/.github/workflows/release-go-image.yml@v0.2.0
+    # the called job declares packages: write for the push; push: false uses none of it
+    permissions:
+      contents: read
+      packages: write
+    with:
+      push: false
+      runs_on: ubuntu-latest
