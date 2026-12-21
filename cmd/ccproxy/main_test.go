@@ -168,6 +168,7 @@ func TestServeRejectsBadConfig(t *testing.T) {
 		{"bad drain timeout", "DRAIN_TIMEOUT", "forever"},
 		{"bad vault addr", "VAULT_ADDR", "vault.example.com:8200"},
 		{"bad vault cache ttl", "VAULT_CACHE_TTL", "0s"},
+		{"bad vault request timeout", "VAULT_REQUEST_TIMEOUT", "0s"},
 		{"http vault addr", "VAULT_ADDR", "http://vault.example.com:8200"},
 		{"bad insecure flag", "VAULT_ALLOW_INSECURE_HTTP", "maybe"},
 	} {
@@ -275,5 +276,27 @@ func TestServeReadsSetupTokenFromVault(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(body) != "Bearer sk-ant-oat01-from-vault" {
 		t.Errorf("upstream saw %d %q, want the Vault setup-token", resp.StatusCode, body)
+	}
+}
+
+func TestServeRejectsDevTokenWithVault(t *testing.T) {
+	dev := filepath.Join(t.TempDir(), "dev.json")
+	content := `{"subscription":{"name":"user@example.com","oauth_token":"sk-ant-oat01-example"},"key_sha256":["` + strings.Repeat("0", 64) + `"]}`
+	if err := os.WriteFile(dev, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
+	t.Setenv("DEV_CONFIG_FILE", dev)
+	t.Setenv("VAULT_ADDR", "https://vault.example.com:8200")
+	t.Setenv("VAULT_AGENT_ADDR", "")
+	t.Setenv("VAULT_SKIP_VERIFY", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := run(ctx, "serve")
+	if err == nil || !strings.Contains(err.Error(), "oauth_token must be omitted when VAULT_ADDR is set") {
+		t.Fatalf("serve err = %v, want a conflicting oauth_token error", err)
+	}
+	if strings.Contains(err.Error(), "sk-ant-oat01-example") || strings.Contains(err.Error(), "user@example.com") {
+		t.Errorf("error %q leaks the dev config", err)
 	}
 }

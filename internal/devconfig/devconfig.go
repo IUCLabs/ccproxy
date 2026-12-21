@@ -20,7 +20,7 @@ import (
 type File struct {
 	Subscription struct {
 		Name string `json:"name"`
-		// OAuthToken may be omitted when setup-tokens come from Vault.
+		// OAuthToken must be omitted when setup-tokens come from Vault.
 		OAuthToken string `json:"oauth_token"`
 	} `json:"subscription"`
 	// KeySHA256 lists the hex SHA-256 of each accepted virtual key.

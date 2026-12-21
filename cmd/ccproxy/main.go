@@ -69,6 +69,9 @@ func newServeCmd() *cobra.Command {
 			var tokens proxy.TokenSource = keys
 			var vc *vault.Client
 			if cfg.Vault.Addr != "" {
+				if keys.HasToken() {
+					return errors.New("dev config: subscription.oauth_token must be omitted when VAULT_ADDR is set")
+				}
 				if vc, err = vault.New(cfg.Vault, log); err != nil {
 					return err
 				}

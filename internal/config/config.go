@@ -17,6 +17,7 @@ const (
 	DefaultVaultKVMount           = "kv"
 	DefaultVaultSubscriptionsPath = "service/ccproxy/subscriptions"
 	DefaultVaultCacheTTL          = 5 * time.Minute
+	DefaultVaultRequestTimeout    = 10 * time.Second
 )
 
 // DefaultDrainTimeout reuses Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
@@ -41,9 +42,9 @@ type Vault struct {
 	KVMount   string
 	// SubscriptionsPath is the KV path under which each subscription's setup-token lives.
 	SubscriptionsPath string
-	// DBCredentialsPath is the KV path of the Postgres username and password; empty disables it.
-	DBCredentialsPath string
 	CacheTTL          time.Duration
+	// RequestTimeout bounds each login and each secret read, retries included.
+	RequestTimeout time.Duration
 	// AllowInsecureHTTP permits an http:// VAULT_ADDR.
 	AllowInsecureHTTP bool
 }
@@ -62,8 +63,8 @@ func Load() (Config, error) {
 			TokenPath:         getenv("VAULT_K8S_TOKEN_PATH", DefaultVaultK8sTokenPath),
 			KVMount:           getenv("VAULT_KV_MOUNT", DefaultVaultKVMount),
 			SubscriptionsPath: getenv("VAULT_SUBSCRIPTIONS_PATH", DefaultVaultSubscriptionsPath),
-			DBCredentialsPath: os.Getenv("VAULT_DB_CREDENTIALS_PATH"),
 			CacheTTL:          DefaultVaultCacheTTL,
+			RequestTimeout:    DefaultVaultRequestTimeout,
 		},
 	}
 	if v := os.Getenv("DRAIN_TIMEOUT"); v != "" {
@@ -84,6 +85,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("VAULT_CACHE_TTL %q: want a positive duration such as 5m", v)
 		}
 		c.Vault.CacheTTL = d
+	}
+	if v := os.Getenv("VAULT_REQUEST_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return Config{}, fmt.Errorf("VAULT_REQUEST_TIMEOUT %q: want a positive duration such as 10s", v)
+		}
+		c.Vault.RequestTimeout = d
 	}
 	return c, nil
 }

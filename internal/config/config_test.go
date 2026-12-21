@@ -72,7 +72,7 @@ func TestLoadRejectsBadDrainTimeout(t *testing.T) {
 }
 
 func TestLoadVault(t *testing.T) {
-	for _, k := range []string{"VAULT_ADDR", "VAULT_K8S_ROLE", "VAULT_K8S_MOUNT", "VAULT_K8S_TOKEN_PATH", "VAULT_KV_MOUNT", "VAULT_SUBSCRIPTIONS_PATH", "VAULT_DB_CREDENTIALS_PATH", "VAULT_CACHE_TTL", "VAULT_ALLOW_INSECURE_HTTP"} {
+	for _, k := range []string{"VAULT_ADDR", "VAULT_K8S_ROLE", "VAULT_K8S_MOUNT", "VAULT_K8S_TOKEN_PATH", "VAULT_KV_MOUNT", "VAULT_SUBSCRIPTIONS_PATH", "VAULT_CACHE_TTL", "VAULT_REQUEST_TIMEOUT", "VAULT_ALLOW_INSECURE_HTTP"} {
 		t.Setenv(k, "")
 	}
 	want := Vault{
@@ -82,6 +82,7 @@ func TestLoadVault(t *testing.T) {
 		KVMount:           "kv",
 		SubscriptionsPath: "service/ccproxy/subscriptions",
 		CacheTTL:          5 * time.Minute,
+		RequestTimeout:    10 * time.Second,
 	}
 	if got := load(t).Vault; got != want {
 		t.Errorf("defaults = %+v, want %+v", got, want)
@@ -90,7 +91,7 @@ func TestLoadVault(t *testing.T) {
 	for k, v := range map[string]string{
 		"VAULT_ADDR": "https://vault.example.com:8200", "VAULT_K8S_ROLE": "proxy", "VAULT_K8S_MOUNT": "k8s/example",
 		"VAULT_K8S_TOKEN_PATH": "/var/run/secrets/vault/token", "VAULT_KV_MOUNT": "secret",
-		"VAULT_SUBSCRIPTIONS_PATH": "ccproxy/subs", "VAULT_DB_CREDENTIALS_PATH": "ccproxy/db", "VAULT_CACHE_TTL": "30s",
+		"VAULT_SUBSCRIPTIONS_PATH": "ccproxy/subs", "VAULT_CACHE_TTL": "30s", "VAULT_REQUEST_TIMEOUT": "3s",
 		"VAULT_ALLOW_INSECURE_HTTP": "true",
 	} {
 		t.Setenv(k, v)
@@ -98,7 +99,7 @@ func TestLoadVault(t *testing.T) {
 	want = Vault{
 		Addr: "https://vault.example.com:8200", K8sRole: "proxy", K8sMount: "k8s/example",
 		TokenPath: "/var/run/secrets/vault/token", KVMount: "secret",
-		SubscriptionsPath: "ccproxy/subs", DBCredentialsPath: "ccproxy/db", CacheTTL: 30 * time.Second,
+		SubscriptionsPath: "ccproxy/subs", CacheTTL: 30 * time.Second, RequestTimeout: 3 * time.Second,
 		AllowInsecureHTTP: true,
 	}
 	if got := load(t).Vault; got != want {
@@ -112,6 +113,17 @@ func TestLoadRejectsBadVaultCacheTTL(t *testing.T) {
 			t.Setenv("VAULT_CACHE_TTL", v)
 			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "VAULT_CACHE_TTL") {
 				t.Errorf("Load() err = %v, want a VAULT_CACHE_TTL error", err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsBadVaultRequestTimeout(t *testing.T) {
+	for _, v := range []string{"10", "0s", "-1s"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv("VAULT_REQUEST_TIMEOUT", v)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "VAULT_REQUEST_TIMEOUT") {
+				t.Errorf("Load() err = %v, want a VAULT_REQUEST_TIMEOUT error", err)
 			}
 		})
 	}

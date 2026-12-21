@@ -1,6 +1,5 @@
-// Package vault reads ccproxy's secrets from Vault (or OpenBao) with
-// Kubernetes auth: subscription setup-tokens and the Postgres credentials.
-// Subscription names may be email addresses, so they never appear in errors or
+// Package vault reads subscription setup-tokens from Vault (or OpenBao) with
+// Kubernetes auth. Subscription names may be email addresses, so they never appear in errors or
 // logs.
 package vault
 
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -29,10 +29,8 @@ var (
 	ErrMissingField = errors.New("vault: secret field missing or empty")
 	// ErrDenied reports a 403 that a fresh login did not fix.
 	ErrDenied = errors.New("vault: permission denied")
-	// ErrUnavailable reports a transport error, 429 or 5xx.
+	// ErrUnavailable reports a transport error, a timeout, 429 or 5xx.
 	ErrUnavailable = errors.New("vault: unavailable")
-	// ErrNotConfigured reports a read of a path that was not configured.
-	ErrNotConfigured = errors.New("vault: not configured")
 
 	errNotReady = errors.New("vault: not logged in yet")
 )
@@ -41,21 +39,16 @@ const (
 	oauthTokenField = "oauth_token"
 	// staleGrace is how long past its TTL a cached secret is served while Vault is unavailable.
 	staleGrace = time.Hour
-	maxBackoff = 30 * time.Second
+	// unavailableBackoff is how long after a failed refresh the stale copy is served without asking Vault again.
+	unavailableBackoff = 30 * time.Second
+	// deniedTTL is how long a denied read is remembered.
+	deniedTTL = 30 * time.Second
+	// minReloginAge: a 403 for a younger token is a policy denial, not a stale token.
+	minReloginAge = 30 * time.Second
+	maxBackoff    = 30 * time.Second
 	// idleRefresh is the re-login interval for a token without a lease.
 	idleRefresh = time.Hour
 )
-
-// Credentials is a Postgres login read from Vault.
-type Credentials struct {
-	Username string
-	Password string
-}
-
-// LogValue keeps the password out of logs.
-func (c Credentials) LogValue() slog.Value {
-	return slog.GroupValue(slog.String("username", c.Username))
-}
 
 // Client logs in with the pod's service-account JWT and caches the secrets it
 // reads. It is safe for concurrent use; Run keeps the login fresh.
@@ -70,20 +63,26 @@ type Client struct {
 
 	mu        sync.Mutex
 	token     string
+	issuedAt  time.Time
 	refreshAt time.Time
 	expiresAt time.Time
 	ready     bool
 	cache     map[string]entry
 }
 
+// entry is a cached secret, or a denial when err is set.
 type entry struct {
 	values  []string
 	fetched time.Time
+	// failedAt is when the last refresh failed as unavailable, or when the denial was recorded.
+	failedAt time.Time
+	err      error
 }
 
 // New builds a client from cfg and the standard VAULT_* client environment
 // (VAULT_CACERT, VAULT_NAMESPACE, ...); it does not contact Vault. VAULT_TOKEN
-// is ignored: the client only uses tokens from its own login.
+// and VAULT_WRAP_TTL are ignored, VAULT_AGENT_ADDR is rejected, and
+// VAULT_SKIP_VERIFY needs VAULT_ALLOW_INSECURE_HTTP=true.
 func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 	u, err := url.Parse(cfg.Addr)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -98,28 +97,33 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 	if cfg.CacheTTL <= 0 {
 		return nil, errors.New("vault: cache TTL must be positive")
 	}
+	if cfg.RequestTimeout <= 0 {
+		return nil, errors.New("vault: request timeout must be positive")
+	}
 	for _, f := range []struct {
-		name     string
-		p        *string
-		optional bool
+		name string
+		p    *string
 	}{
-		{"VAULT_K8S_MOUNT", &cfg.K8sMount, false},
-		{"VAULT_KV_MOUNT", &cfg.KVMount, false},
-		{"VAULT_SUBSCRIPTIONS_PATH", &cfg.SubscriptionsPath, false},
-		{"VAULT_DB_CREDENTIALS_PATH", &cfg.DBCredentialsPath, true},
+		{"VAULT_K8S_MOUNT", &cfg.K8sMount},
+		{"VAULT_KV_MOUNT", &cfg.KVMount},
+		{"VAULT_SUBSCRIPTIONS_PATH", &cfg.SubscriptionsPath},
 	} {
 		*f.p = strings.Trim(*f.p, "/")
-		if *f.p == "" && f.optional {
-			continue
-		}
 		if !validPath(*f.p) {
 			return nil, fmt.Errorf("vault: invalid %s %q", f.name, *f.p)
 		}
+	}
+	// the client would dial VAULT_AGENT_ADDR instead of VAULT_ADDR, skipping the scheme check
+	if os.Getenv(vaultapi.EnvVaultAgentAddr) != "" {
+		return nil, errors.New("VAULT_AGENT_ADDR is not supported: unset it and use VAULT_ADDR")
 	}
 
 	vc := vaultapi.DefaultConfig()
 	if vc.Error != nil {
 		return nil, fmt.Errorf("vault client environment: %w", vc.Error)
+	}
+	if tc := vc.TLSConfig(); !cfg.AllowInsecureHTTP && (tc == nil || tc.InsecureSkipVerify) {
+		return nil, errors.New("VAULT_SKIP_VERIFY turns off certificate checks: unset it or set VAULT_ALLOW_INSECURE_HTTP=true")
 	}
 	vc.Address = cfg.Addr
 	api, err := vaultapi.NewClient(vc)
@@ -132,6 +136,9 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 		return nil, fmt.Errorf("vault client: %w", err)
 	}
 	login.ClearToken()
+	noWrap := func(string, string) string { return "" }
+	api.SetWrappingLookupFunc(noWrap)
+	login.SetWrappingLookupFunc(noWrap)
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -201,27 +208,6 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 	return v[0], nil
 }
 
-// Invalidate drops a subscription's cached setup-token, so the next Token
-// call reads Vault again.
-func (c *Client) Invalidate(subscription string) {
-	c.mu.Lock()
-	delete(c.cache, c.subscriptionPath(subscription))
-	c.mu.Unlock()
-}
-
-// DBCredentials returns the username and password fields at the configured
-// database credentials path.
-func (c *Client) DBCredentials(ctx context.Context) (Credentials, error) {
-	if c.cfg.DBCredentialsPath == "" {
-		return Credentials{}, fmt.Errorf("database credentials: %w", ErrNotConfigured)
-	}
-	v, err := c.cached(ctx, c.cfg.KVMount+"/data/"+c.cfg.DBCredentialsPath, "username", "password")
-	if err != nil {
-		return Credentials{}, fmt.Errorf("database credentials: %w", err)
-	}
-	return Credentials{Username: v[0], Password: v[1]}, nil
-}
-
 // subscriptionPath is unescaped: the client escapes the URL path, and the
 // name is already validated to have no '/' or dot segment.
 func (c *Client) subscriptionPath(name string) string {
@@ -233,38 +219,65 @@ func (c *Client) cached(ctx context.Context, path string, fields ...string) ([]s
 	c.mu.Lock()
 	e, ok := c.cache[path]
 	c.mu.Unlock()
-	if ok && now.Sub(e.fetched) < c.cfg.CacheTTL {
-		return e.values, nil
+	if ok {
+		switch {
+		case e.err != nil:
+			if now.Sub(e.failedAt) < deniedTTL {
+				return nil, e.err
+			}
+		case now.Sub(e.fetched) < c.cfg.CacheTTL:
+			return e.values, nil
+		case !e.failedAt.IsZero() && now.Sub(e.failedAt) < unavailableBackoff && c.servable(e, now):
+			return e.values, nil
+		}
 	}
 
 	ch := c.flight.DoChan(path, func() (any, error) {
-		return c.readFields(context.WithoutCancel(ctx), path, fields)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
+		defer cancel()
+		return c.refresh(rctx, path, fields)
 	})
-	var res singleflight.Result
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case res = <-ch:
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]string), nil
 	}
-	if res.Err == nil {
-		values := res.Val.([]string)
-		c.mu.Lock()
-		c.cache[path] = entry{values: values, fetched: c.now()}
-		c.mu.Unlock()
+}
+
+func (c *Client) servable(e entry, now time.Time) bool {
+	return e.err == nil && now.Sub(e.fetched) < c.cfg.CacheTTL+staleGrace
+}
+
+// refresh reads path and updates its cache entry. It runs once per flight, so
+// the stale warning is logged at most once per back-off window.
+func (c *Client) refresh(ctx context.Context, path string, fields []string) ([]string, error) {
+	values, err := c.readFields(ctx, path, fields)
+	now := c.now()
+	c.mu.Lock()
+	e, ok := c.cache[path]
+	stale := false
+	switch {
+	case err == nil:
+		c.cache[path] = entry{values: values, fetched: now}
+	case errors.Is(err, ErrUnavailable) && ok && c.servable(e, now):
+		e.failedAt = now
+		c.cache[path] = e
+		values, stale = e.values, true
+	case errors.Is(err, ErrDenied):
+		c.cache[path] = entry{err: err, failedAt: now}
+	default:
+		delete(c.cache, path)
+	}
+	c.mu.Unlock()
+	if stale {
+		c.log.Warn("serving cached vault secret after a failed refresh", "err", err, "retry_in", unavailableBackoff)
 		return values, nil
 	}
-	if errors.Is(res.Err, ErrUnavailable) && ok && now.Sub(e.fetched) < c.cfg.CacheTTL+staleGrace {
-		c.log.Warn("serving cached vault secret after a failed refresh", "err", res.Err)
-		return e.values, nil
-	}
-	if ok {
-		c.mu.Lock()
-		if cur, still := c.cache[path]; still && cur.fetched.Equal(e.fetched) {
-			delete(c.cache, path)
-		}
-		c.mu.Unlock()
-	}
-	return nil, res.Err
+	return values, err
 }
 
 func (c *Client) readFields(ctx context.Context, path string, fields []string) ([]string, error) {
@@ -290,10 +303,11 @@ func (c *Client) readFields(ctx context.Context, path string, fields []string) (
 	return out, nil
 }
 
-// read retries once with a fresh login when Vault answers 403.
+// read retries once with a fresh login when Vault answers 403, unless the
+// token is too young to be the cause.
 func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error) {
 	for attempt := 0; ; attempt++ {
-		used, err := c.ensureToken(ctx)
+		used, issued, err := c.ensureToken(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -302,7 +316,7 @@ func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error
 			return secret, nil
 		}
 		err = classify(err)
-		if !errors.Is(err, ErrDenied) || attempt > 0 {
+		if !errors.Is(err, ErrDenied) || attempt > 0 || c.now().Sub(issued) < minReloginAge {
 			return nil, err
 		}
 		if _, err := c.relogin(ctx, used); err != nil {
@@ -311,14 +325,21 @@ func (c *Client) read(ctx context.Context, path string) (*vaultapi.Secret, error
 	}
 }
 
-func (c *Client) ensureToken(ctx context.Context) (string, error) {
+func (c *Client) ensureToken(ctx context.Context) (string, time.Time, error) {
 	c.mu.Lock()
-	tok, exp := c.token, c.expiresAt
+	tok, exp, issued := c.token, c.expiresAt, c.issuedAt
 	c.mu.Unlock()
 	if tok != "" && (exp.IsZero() || c.now().Before(exp)) {
-		return tok, nil
+		return tok, issued, nil
 	}
-	return c.relogin(ctx, tok)
+	tok, err := c.relogin(ctx, tok)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	c.mu.Lock()
+	issued = c.issuedAt
+	c.mu.Unlock()
+	return tok, issued, nil
 }
 
 // relogin logs in unless another caller already replaced the token stale.
@@ -331,11 +352,13 @@ func (c *Client) relogin(ctx context.Context, stale string) (string, error) {
 		if stale != "" && tok != "" && tok != stale {
 			return tok, nil
 		}
-		return c.doLogin(context.WithoutCancel(ctx))
+		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
+		defer cancel()
+		return c.doLogin(lctx)
 	})
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", classify(ctx.Err())
 	case res := <-ch:
 		if res.Err != nil {
 			return "", res.Err
@@ -369,6 +392,7 @@ func (c *Client) doLogin(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.token = secret.Auth.ClientToken
+	c.issuedAt = issued
 	c.api.SetToken(c.token)
 	c.ready = true
 	if lease <= 0 {
@@ -414,8 +438,12 @@ func classify(err error) error {
 // audience, service account) but never echo the JWT.
 func loginError(err error) error {
 	var re *vaultapi.ResponseError
-	if errors.As(err, &re) {
-		return fmt.Errorf("HTTP %d: %s", re.StatusCode, strings.Join(re.Errors, "; "))
+	if !errors.As(err, &re) {
+		return classify(err)
 	}
-	return classify(err)
+	msg := fmt.Sprintf("HTTP %d: %s", re.StatusCode, strings.Join(re.Errors, "; "))
+	if re.StatusCode == http.StatusTooManyRequests || re.StatusCode >= 500 {
+		return fmt.Errorf("%w: %s", ErrUnavailable, msg)
+	}
+	return errors.New(msg)
 }
