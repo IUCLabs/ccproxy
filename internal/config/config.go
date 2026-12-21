@@ -44,6 +44,7 @@ type Config struct {
 	DrainTimeout time.Duration
 	Vault        Vault
 	DB           DB
+	Reaper       Reaper
 }
 
 // DB configures the Postgres store; an empty Host disables it. The username
@@ -128,6 +129,9 @@ func Load() (Config, error) {
 		c.Vault.RequestTimeout = d
 	}
 	if err := c.loadDB(); err != nil {
+		return Config{}, err
+	}
+	if err := c.loadReaper(); err != nil {
 		return Config{}, err
 	}
 	return c, nil
