@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -20,6 +21,8 @@ import (
 )
 
 var version = "dev"
+
+var errNoKeySource = errors.New("no key source configured")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -51,11 +54,15 @@ func newServeCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			log := slog.New(slog.NewJSONHandler(cmd.OutOrStdout(), nil))
-			cfg := config.Load()
+			cfg, err := config.Load()
+			if err != nil {
+				return err
+			}
 
 			keys := &devconfig.Static{}
+			ready := func() error { return errNoKeySource }
 			if cfg.DevConfigFile != "" {
-				var err error
+				ready = nil
 				if keys, err = devconfig.Load(cfg.DevConfigFile); err != nil {
 					return fmt.Errorf("dev config: %w", err)
 				}
@@ -73,7 +80,7 @@ func newServeCmd() *cobra.Command {
 			if cfg.DevConfigFile == "" {
 				log.Warn("DEV_CONFIG_FILE not set; every API request will be rejected")
 			}
-			return server.Serve(cmd.Context(), ln, api)
+			return server.Serve(cmd.Context(), ln, api, server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready})
 		},
 	}
 }

@@ -1,3 +1,6 @@
+# go.mod pins a newer Go than some machines ship; let go fetch it.
+export GOTOOLCHAIN ?= auto
+
 BINARY  := ccproxy
 DIST    := dist
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -28,7 +31,7 @@ clean:
 
 # Load the release image into the local Docker daemon as ko.local/ccproxy:<version>.
 docker:
-	VERSION=$(VERSION) KO_DOCKER_REPO=ko.local/$(BINARY) GOTOOLCHAIN=auto go run github.com/google/ko@v0.19.1 build \
+	VERSION=$(VERSION) KO_DOCKER_REPO=ko.local/$(BINARY) go run github.com/google/ko@v0.19.1 build \
 		--bare --sbom=none --platform linux/amd64 --tags $(VERSION) ./cmd/ccproxy
 
 DEFAULT_BRANCH ?= main

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/IUCLabs/ccproxy/internal/proxy"
@@ -26,7 +27,7 @@ type File struct {
 }
 
 // Static accepts a fixed set of keys for a single subscription. The zero
-// value rejects every key.
+// value, used when no config file is set, rejects every key and has no token.
 type Static struct {
 	subscription string
 	token        string
@@ -44,6 +45,9 @@ func Load(path string) (*Static, error) {
 	var f File
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: unexpected content after the JSON object", path)
 	}
 	s, err := New(f)
 	if err != nil {
@@ -85,6 +89,7 @@ func (s *Static) Authenticate(_ context.Context, key string) (proxy.Principal, e
 
 // Token implements proxy.TokenSource.
 func (s *Static) Token(_ context.Context, subscription string) (string, error) {
+	// only the zero value has an empty token; New requires one
 	if s.token == "" || subscription != s.subscription {
 		return "", errors.New("unknown subscription")
 	}

@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestHandlerRoutes(t *testing.T) {
@@ -33,11 +36,67 @@ func TestHandlerRoutes(t *testing.T) {
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			Handler(api).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			Handler(api, nil).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 			if rec.Code != tc.want {
 				t.Errorf("status = %d, want %d", rec.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadyz(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ready func() error
+		want  int
+		body  string
+	}{
+		{"no check", nil, http.StatusOK, "ok"},
+		{"ready", func() error { return nil }, http.StatusOK, "ok"},
+		{"not ready", func() error { return errors.New("no key source configured") }, http.StatusServiceUnavailable, "no key source configured"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			Handler(http.NotFoundHandler(), tc.ready).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if rec.Code != tc.want || !strings.Contains(rec.Body.String(), tc.body) {
+				t.Errorf("readyz = %d %q, want %d containing %q", rec.Code, rec.Body.String(), tc.want, tc.body)
+			}
+			rec = httptest.NewRecorder()
+			Handler(http.NotFoundHandler(), tc.ready).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("healthz = %d, want 200 whatever readiness says", rec.Code)
+			}
+		})
+	}
+}
+
+func TestServeGivesUpAfterDrainTimeout(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(started)
+		<-release
+	})
+
+	ln := listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, ln, h, 50*time.Millisecond) }()
+	go func() {
+		if resp, err := http.Get("http://" + ln.Addr().String()); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	<-started
+	cancel()
+	select {
+	case err := <-served:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("serve = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve still draining long after the drain timeout")
 	}
 }
 
@@ -52,7 +111,7 @@ func TestServeFinishesInFlightRequestOnShutdown(t *testing.T) {
 	ln := listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
-	go func() { served <- serve(ctx, ln, h) }()
+	go func() { served <- serve(ctx, ln, h, time.Minute) }()
 
 	type result struct {
 		body string
@@ -98,7 +157,7 @@ func TestServeFinishesInFlightRequestOnShutdown(t *testing.T) {
 func TestServeReturnsListenerError(t *testing.T) {
 	ln := listen(t)
 	_ = ln.Close()
-	if err := Serve(t.Context(), ln, http.NotFoundHandler()); err == nil {
+	if err := Serve(t.Context(), ln, http.NotFoundHandler(), Options{DrainTimeout: time.Second}); err == nil {
 		t.Fatal("Serve succeeded on a closed listener")
 	}
 }
