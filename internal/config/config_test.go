@@ -183,6 +183,14 @@ func TestLoadRejectsBadDB(t *testing.T) {
 		{"unknown sslmode", map[string]string{"DB_SSLMODE": "on"}, "DB_SSLMODE"},
 		{"sslmode checked while disabled", map[string]string{"DB_HOST": "", "DB_SSLMODE": "VERIFY-FULL"}, "DB_SSLMODE"},
 		{"no name", map[string]string{"DB_NAME": ""}, "DB_NAME is required"},
+		{"host with port", map[string]string{"DB_HOST": "db.example.com:5432"}, "DB_HOST"},
+		{"host as url", map[string]string{"DB_HOST": "postgres://db.example.com"}, "DB_HOST"},
+		{"host list", map[string]string{"DB_HOST": "db1.example.com,db2.example.com"}, "DB_HOST"},
+		{"host with user", map[string]string{"DB_HOST": "user@db.example.com"}, "DB_HOST"},
+		{"host with space", map[string]string{"DB_HOST": "db .example.com"}, "DB_HOST"},
+		{"socket path", map[string]string{"DB_HOST": "/var/run/postgresql"}, "DB_HOST"},
+		{"empty label", map[string]string{"DB_HOST": "db..example.com"}, "DB_HOST"},
+		{"bracketed ipv6", map[string]string{"DB_HOST": "[2001:db8::1]"}, "DB_HOST"},
 		{"no vault", map[string]string{"VAULT_ADDR": ""}, "VAULT_ADDR is not"},
 		{"no credentials path", map[string]string{"VAULT_DB_CREDENTIALS_PATH": ""}, "VAULT_DB_CREDENTIALS_PATH is not"},
 	} {
@@ -196,6 +204,23 @@ func TestLoadRejectsBadDB(t *testing.T) {
 			}
 			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("Load() err = %v, want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsDBHosts(t *testing.T) {
+	for _, host := range []string{"postgres-pooler", "postgres-pooler.ccproxy.svc", "db.example.com.", "192.0.2.10", "2001:db8::1", "pg_1.example.com"} {
+		t.Run(host, func(t *testing.T) {
+			clearDBEnv(t)
+			for k, v := range map[string]string{
+				"DB_HOST": host, "DB_NAME": "ccproxy",
+				"VAULT_ADDR": "https://vault.example.com:8200", "VAULT_DB_CREDENTIALS_PATH": "ccproxy/db",
+			} {
+				t.Setenv(k, v)
+			}
+			if got := load(t).DB.Host; got != host {
+				t.Errorf("DB.Host = %q, want %q", got, host)
 			}
 		})
 	}

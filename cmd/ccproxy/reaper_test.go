@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/IUCLabs/ccproxy/internal/config"
+	"github.com/IUCLabs/ccproxy/internal/vault"
 )
 
 type purgeCall struct {
@@ -171,7 +172,7 @@ func TestDefaultJitterWithinInterval(t *testing.T) {
 func TestRedactingStorePurgeKeys(t *testing.T) {
 	inner := &fakePurger{n: 2, ran: true, err: errors.New("auth failed for password s3cret")}
 	o := newDBOpener(nil, discardLog())
-	o.store = redactingStore{dbStore: inner, password: "s3cret"}
+	o.store = redactingStore{dbStore: inner, creds: vault.NewCredentials("ccproxy", "s3cret")}
 	p := o.purger()
 	if p == nil {
 		t.Fatal("purger() = nil for an open store")
@@ -190,4 +191,43 @@ func TestRedactingStorePurgeKeys(t *testing.T) {
 	if o.purger() != nil {
 		t.Error("purger() before open is not nil")
 	}
+}
+
+func TestDBOpenerPurgeSignalsAuthFailure(t *testing.T) {
+	p := &fakePurger{err: redactErr(connectAuthErr("28P01", ""), "")}
+	o := newDBOpener(nil, discardLog())
+	o.store = p
+	if _, _, err := o.purger().PurgeKeys(t.Context(), reaperNow); !errors.Is(err, errDBAuth) {
+		t.Fatalf("PurgeKeys err = %v, want errDBAuth", err)
+	}
+	select {
+	case <-o.authFailed:
+	default:
+		t.Error("a purge refused for its credentials did not signal a reopen")
+	}
+}
+
+func TestDBOpenerPurgeRetriesOnStoreSwappedMidCall(t *testing.T) {
+	fresh := &fakePurger{n: 4, ran: true}
+	o := newDBOpener(nil, discardLog())
+	old := &swappingPurger{fakePurger: fakePurger{err: errors.New("closed pool")}, swap: func() {
+		o.mu.Lock()
+		o.store = fresh
+		o.mu.Unlock()
+	}}
+	o.store = old
+	n, ran, err := o.purger().PurgeKeys(t.Context(), reaperNow)
+	if err != nil || n != 4 || !ran {
+		t.Errorf("PurgeKeys across a swap = %d, %v, %v; want the new store's answer", n, ran, err)
+	}
+}
+
+type swappingPurger struct {
+	fakePurger
+	swap func()
+}
+
+func (s *swappingPurger) PurgeKeys(ctx context.Context, cutoff time.Time) (int64, bool, error) {
+	s.swap()
+	return s.fakePurger.PurgeKeys(ctx, cutoff)
 }

@@ -220,9 +220,51 @@ func TestServeRejectsDBWithoutVault(t *testing.T) {
 	}
 }
 
+func TestServeRejectsDevConfigWithDB(t *testing.T) {
+	dev := filepath.Join(t.TempDir(), "dev.json")
+	content := `{"subscription":{"name":"user@example.com"},"key_sha256":["` + strings.Repeat("0", 64) + `"]}`
+	if err := os.WriteFile(dev, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{
+		"LISTEN_ADDR": "127.0.0.1:0", "DEV_CONFIG_FILE": dev,
+		"VAULT_ADDR": "https://vault.example.com:8200", "VAULT_DB_CREDENTIALS_PATH": "service/ccproxy/postgres",
+		"DB_HOST": "db.example.com", "DB_NAME": "ccproxy",
+	} {
+		t.Setenv(k, v)
+	}
+	const want = "unset it when DB_HOST is set"
+	if _, err := run(t.Context(), "serve"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("serve err = %v, want %q", err, want)
+	}
+}
+
+func TestRunServeClosesOpenStoreOnShutdown(t *testing.T) {
+	s := &fakeStore{}
+	db := newDBOpener(func(context.Context, bool) (dbStore, error) { return s, nil }, slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithCancel(t.Context())
+	err := runServe(ctx, nil, db, func(ctx context.Context) error {
+		for db.Ready() != nil {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		<-ctx.Done()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runServe: %v", err)
+	}
+	if n := s.closed.Load(); n != 1 {
+		t.Errorf("store closed %d times, want once", n)
+	}
+	if err := db.Ready(); !errors.Is(err, errDBNotOpen) {
+		t.Errorf("Ready() after runServe = %v, want errDBNotOpen", err)
+	}
+}
+
 func TestRunServeStopsOpenerWhenServeFails(t *testing.T) {
 	var attempts atomic.Int32
-	db := newDBOpener(func(context.Context) (dbStore, error) {
+	db := newDBOpener(func(context.Context, bool) (dbStore, error) {
 		attempts.Add(1)
 		return nil, errors.New("connection refused")
 	}, slog.New(slog.DiscardHandler))
@@ -389,10 +431,6 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 	defer vaultSrv.Close()
 
 	dir := t.TempDir()
-	dev := filepath.Join(dir, "dev.json")
-	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com"},"key_sha256":["`+strings.Repeat("0", 64)+`"]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	jwt := filepath.Join(dir, "jwt")
 	if err := os.WriteFile(jwt, []byte("example-jwt"), 0o600); err != nil {
 		t.Fatal(err)
@@ -408,7 +446,7 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 	addr := free()
 	_, dbPort, _ := net.SplitHostPort(free())
 	for k, v := range map[string]string{
-		"LISTEN_ADDR": addr, "DEV_CONFIG_FILE": dev,
+		"LISTEN_ADDR": addr, "DEV_CONFIG_FILE": "",
 		"VAULT_ADDR": vaultSrv.URL, "VAULT_ALLOW_INSECURE_HTTP": "true", "VAULT_K8S_TOKEN_PATH": jwt, "VAULT_TOKEN": "", "VAULT_NAMESPACE": "",
 		"VAULT_MAX_RETRIES": "0", "VAULT_AGENT_ADDR": "", "VAULT_CACERT": "", "VAULT_K8S_MOUNT": "",
 		"VAULT_DB_CREDENTIALS_PATH": "service/ccproxy/postgres",
@@ -441,6 +479,19 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 	}
 	if code, body := get("/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(body, "database") {
 		t.Errorf("readyz = %d %q, want 503 naming the database", code, body)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", "sk-ccp-example")
+	if resp, err := http.DefaultClient.Do(req); err != nil {
+		t.Errorf("request: %v", err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("request while the database is down = %d, want 503 (fail closed)", resp.StatusCode)
+		}
 	}
 
 	cancel()

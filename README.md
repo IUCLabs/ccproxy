@@ -2,10 +2,10 @@
 
 Anthropic-compatible proxy that issues virtual API keys backed by Claude subscriptions.
 
-**Status:** early development. The proxy forwards requests for one subscription
-and a fixed set of keys from a development config file. A Postgres store for
-subscriptions, roles and keys is opened at startup when configured but not used
-for requests yet. Setup-tokens can come from Vault instead of the config file. Key issuance is not implemented yet.
+**Status:** early development. With `DB_HOST` set, requests are checked against
+the keys in the Postgres store; without it, against a fixed set of keys from a
+development config file. Setup-tokens can come from Vault instead of the config
+file. Key issuance is not implemented yet.
 
 Claude Code is the only supported client. ccproxy never changes a request's
 identity, user agent or system prompt.
@@ -32,9 +32,12 @@ client's `anthropic-beta` flags. Everything else, including streamed events and
 error responses, passes through unchanged. Bodies and credentials are never
 logged.
 
-Every other path returns 404. `/readyz` returns 503 while no key source is
-configured, until the first Vault login succeeds when Vault is configured, or
-while the database is not open or does not answer a ping when `DB_HOST` is set.
+Every other path returns 404. `/readyz` returns 503 while neither `DB_HOST`
+nor `DEV_CONFIG_FILE` is set, until the first Vault login succeeds when Vault is configured, or
+until the database has first been opened when `DB_HOST` is set. A database that
+stops answering pings after that does not make the replica unready, so during
+an outage the Service keeps routing to it and cached keys keep working through
+the stale grace.
 On SIGINT or SIGTERM the server stops accepting connections and
 waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
 finish. A second signal ends it at once. In Kubernetes, set
@@ -52,7 +55,7 @@ body; only the shutdown drain can end a stream early.
 |---|---|---|
 | `LISTEN_ADDR` | `:8000` | Listen address |
 | `UPSTREAM_URL` | `https://api.anthropic.com` | Anthropic API base URL |
-| `DEV_CONFIG_FILE` | unset | Development config file; without it every API request is rejected |
+| `DEV_CONFIG_FILE` | unset | Development config file, only without `DB_HOST`; with neither set every API request is rejected |
 | `DRAIN_TIMEOUT` | `10m` | Longest wait for requests in flight at shutdown, as a Go duration |
 | `VAULT_ADDR` | unset | Vault or OpenBao address; set it to read setup-tokens from Vault. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
 | `VAULT_ALLOW_INSECURE_HTTP` | `false` | Allow an `http://` `VAULT_ADDR` or `VAULT_SKIP_VERIFY=true` |
@@ -64,7 +67,7 @@ body; only the shutdown drain can end a stream early.
 | `VAULT_DB_CREDENTIALS_PATH` | unset | Optional KV path of the Postgres credentials, fields `username` and `password`; must not be under `VAULT_SUBSCRIPTIONS_PATH`. Required when `DB_HOST` is set |
 | `VAULT_CACHE_TTL` | `5m` | How long a secret read from Vault is reused |
 | `VAULT_REQUEST_TIMEOUT` | `10s` | Longest wait for one Vault login or secret read, retries included |
-| `DB_HOST` | unset | Postgres host; set it to open the store. Needs `VAULT_ADDR` and `VAULT_DB_CREDENTIALS_PATH` |
+| `DB_HOST` | unset | Postgres host name or IP address, without a port; set it to check keys against the store. Needs `VAULT_ADDR` and `VAULT_DB_CREDENTIALS_PATH` |
 | `DB_PORT` | `5432` | Postgres port |
 | `DB_NAME` | unset | Database name; required when `DB_HOST` is set |
 | `DB_SSLMODE` | `verify-full` | libpq `sslmode`; set `PGSSLROOTCERT` to trust a private CA |
@@ -76,11 +79,37 @@ body; only the shutdown drain can end a stream early.
 When `DB_HOST` is set, ccproxy reads the username and password from Vault,
 connects and applies migrations in the background, retrying with backoff from
 1 second up to 30 seconds, so `/healthz` answers at once and a database outage
-does not restart the process. Each retry asks for the credentials again, so a
-password rotated during an outage is used once `VAULT_CACHE_TTL` expires. A
-password rotated in Vault is not picked up by an already open pool; restart
-ccproxy after rotating it.
-Each attempt, migrations included, is cut off after 2 minutes and retried.
+does not restart the process. Connecting is cut off after 30 seconds and
+migrations, including the wait for another replica's migration lock, after 5
+minutes. Each retry asks for the credentials again, so a password rotated
+during an outage is used once `VAULT_CACHE_TTL` expires; a retry after the
+database rejected the password reads Vault past the cache.
+
+Once open, the database is pinged every 10 seconds. After a minute of failed
+pings, logged when they start and stop failing, ccproxy opens a new pool with credentials read from Vault past the cache
+and swaps it in; the old pool keeps serving until then, and a lookup that
+lands on it just as it is closed is retried on the new one. A rotated password
+leaves the old pool's open sessions working, so pings can keep passing while
+new connections are refused: as soon as a ping or key lookup is refused for
+its credentials (SQLSTATE `28P01` or `28000`), ccproxy reopens the pool the
+same way, at most once every 30 seconds, without a restart. The old pool is
+closed in the background once its connections in use are returned.
+
+### Keys
+
+With `DB_HOST` set, a request's key must start with `sk-ccp-`; its SHA-256 is
+looked up in the store. The key must be neither revoked nor expired and its
+role must exist. The request uses the first of the role's subscriptions that is
+enabled; a role without an enabled subscription gets a 503. Each replica caches an accepted key for 30
+seconds and a rejected one for 5 seconds, so a revocation takes effect within
+30 seconds. A cached key past its expiry is rejected without a lookup.
+
+While the database cannot answer, a key accepted in the last 30 seconds plus a
+5-minute stale grace keeps working; any other key gets a 503, never a 401, so
+ccproxy fails closed without telling the client its key is bad. For 5 seconds
+after a failed lookup such cached keys are served without asking the database
+again, so a hanging database does not hold every request for the 2-second
+lookup timeout.
 
 ### Vault
 
@@ -115,6 +144,7 @@ vault kv put kv/service/ccproxy/subscriptions/user@example.com oauth_token=<clau
 
 ### Development config file
 
+For development without a database; startup fails if `DB_HOST` is also set.
 Omit `oauth_token` when `VAULT_ADDR` is set; startup fails if both are given.
 
 ```json

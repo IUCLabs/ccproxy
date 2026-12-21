@@ -217,3 +217,58 @@ func TestNewCredentials(t *testing.T) {
 		t.Error("formatted credentials hold the password")
 	}
 }
+
+func TestRefreshDBCredentialsBypassesFreshCache(t *testing.T) {
+	const rotated = "pg-password-rotated"
+	f, c, _ := setupDB(t)
+	if _, err := c.DBCredentials(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeVault) { f.secrets[dbURL] = map[string]any{"username": dbUser, "password": rotated} })
+	if got, err := c.DBCredentials(t.Context()); err != nil || got.Password() != dbPassword {
+		t.Fatalf("cached DBCredentials() = %v, %v; want the cached password", got, err)
+	}
+	got, err := c.RefreshDBCredentials(t.Context())
+	if err != nil || got.Password() != rotated {
+		t.Fatalf("RefreshDBCredentials() = %v, %v; want the rotated password", got, err)
+	}
+	if got, err := c.DBCredentials(t.Context()); err != nil || got.Password() != rotated {
+		t.Fatalf("DBCredentials() after refresh = %v, %v; want the rotated password cached", got, err)
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2: the first read and the forced one", reads)
+	}
+}
+
+func TestRefreshDBCredentialsBacksOffWhenUnavailable(t *testing.T) {
+	f, c, _ := setupDB(t)
+	c.log = slog.New(slog.DiscardHandler)
+	if _, err := c.DBCredentials(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeVault) { f.kvStatus = http.StatusServiceUnavailable })
+	for range 3 {
+		got, err := c.RefreshDBCredentials(t.Context())
+		if err != nil || got.Password() != dbPassword {
+			t.Fatalf("RefreshDBCredentials() = %v, %v; want the cached credentials", got, err)
+		}
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2: one failed forced refresh, then the back-off", reads)
+	}
+}
+
+func TestRefreshDBCredentialsKeepsDenial(t *testing.T) {
+	f, c, _ := setupDB(t)
+	f.set(func(f *fakeVault) { f.denyAll = true })
+	if _, err := c.DBCredentials(t.Context()); !errors.Is(err, ErrDenied) {
+		t.Fatalf("err = %v, want ErrDenied", err)
+	}
+	_, before := f.counts()
+	if _, err := c.RefreshDBCredentials(t.Context()); !errors.Is(err, ErrDenied) {
+		t.Fatalf("refresh err = %v, want the remembered ErrDenied", err)
+	}
+	if _, after := f.counts(); after != before {
+		t.Errorf("reads %d -> %d: a remembered denial was retried", before, after)
+	}
+}

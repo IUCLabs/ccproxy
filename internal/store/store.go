@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"time"
 
 	"github.com/IUCLabs/golib/pg"
 	"github.com/jackc/pgx/v5"
@@ -38,17 +39,42 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
+// Options tune Open. A zero timeout leaves that phase bounded only by ctx.
+type Options struct {
+	Logger *slog.Logger
+	// ConnectTimeout bounds connecting and the first ping.
+	ConnectTimeout time.Duration
+	// MigrateTimeout bounds migrations, including the wait for another
+	// replica's migration lock.
+	MigrateTimeout time.Duration
+}
+
 // Open connects to dsn and applies the embedded migrations under an advisory
-// lock before returning. log may be nil.
-func Open(ctx context.Context, dsn string, log *slog.Logger) (*Store, error) {
-	pool, err := pg.NewMigrated(ctx, dsn, migrations.FS, pg.MigrateOptions{
-		LockName: migrations.LockName,
-		Logger:   log,
-	})
+// lock before returning.
+func Open(ctx context.Context, dsn string, opts Options) (*Store, error) {
+	cctx, cancel := withTimeout(ctx, opts.ConnectTimeout)
+	pool, err := pg.New(cctx, dsn, opts.Logger)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
+	mctx, cancel := withTimeout(ctx, opts.MigrateTimeout)
+	defer cancel()
+	if err := pg.Migrate(mctx, pool, migrations.FS, pg.MigrateOptions{
+		LockName: migrations.LockName,
+		Logger:   opts.Logger,
+	}); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	return &Store{pool: pool}, nil
+}
+
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 // Ping reports whether the database is reachable, for readiness checks.

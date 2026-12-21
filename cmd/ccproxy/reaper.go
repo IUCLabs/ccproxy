@@ -21,25 +21,41 @@ type keyPurger interface {
 
 var _ keyPurger = (*store.Store)(nil)
 
-// PurgeKeys strips the password from purge errors, as Ping does.
+// PurgeKeys redacts and classifies purge errors, as Ping does.
 func (s redactingStore) PurgeKeys(ctx context.Context, cutoff time.Time) (int64, bool, error) {
 	p, ok := s.dbStore.(keyPurger)
 	if !ok {
 		return 0, false, errNoPurge
 	}
 	n, ran, err := p.PurgeKeys(ctx, cutoff)
-	if err != nil {
-		err = errors.New(redact(err, s.password))
-	}
-	return n, ran, err
+	return n, ran, s.redact(err)
 }
 
-// purger returns the open store, or nil until Run has opened it.
+// purger returns o, or nil until Run has opened the store.
 func (o *dbOpener) purger() keyPurger {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	p, _ := o.store.(keyPurger)
-	return p
+	if _, err := o.current(); err != nil {
+		return nil
+	}
+	return o
+}
+
+type purgeResult struct {
+	n   int64
+	ran bool
+}
+
+// PurgeKeys purges on whichever store is open, through withStore so an auth
+// failure signals a reopen and a store swapped mid-purge is retried.
+func (o *dbOpener) PurgeKeys(ctx context.Context, cutoff time.Time) (int64, bool, error) {
+	r, err := withStore(o, func(s dbStore) (purgeResult, error) {
+		p, ok := s.(keyPurger)
+		if !ok {
+			return purgeResult{}, errNoPurge
+		}
+		n, ran, err := p.PurgeKeys(ctx, cutoff)
+		return purgeResult{n, ran}, err
+	})
+	return r.n, r.ran, err
 }
 
 // keyReaper periodically deletes keys that expired or were revoked more than
