@@ -265,7 +265,7 @@ func TestRequeueMergesInChunksKeepingNewerAndCap(t *testing.T) {
 	t.Cleanup(func() { requeueChunk = old })
 
 	f := &fakeToucher{err: errors.New("down")}
-	r, _ := newRecorder(t, f, Options{MaxPending: 5})
+	r, buf := newRecorder(t, f, Options{MaxPending: 5})
 	for _, id := range []string{"a", "b", "c", "d"} {
 		r.Used(id, t0)
 	}
@@ -289,7 +289,110 @@ func TestRequeueMergesInChunksKeepingNewerAndCap(t *testing.T) {
 			t.Errorf("use of %s made during the failed flush lost", id)
 		}
 	}
-	if r.dropped != 1 {
-		t.Errorf("dropped = %d, want 1 key over the cap", r.dropped)
+	if r.dropped != 0 {
+		t.Errorf("dropped = %d, want retries kept out of the between-flushes count", r.dropped)
 	}
+	if !strings.Contains(buf.String(), "retries dropped") || !strings.Contains(buf.String(), "dropped=1") {
+		t.Errorf("log = %q, want the one retry over the cap reported as such", buf.String())
+	}
+}
+
+// hungToucher blocks each TouchKeys until its context ends, like a database
+// that stops answering.
+type hungToucher struct {
+	mu       sync.Mutex
+	calls    int
+	hangFrom int
+}
+
+func (h *hungToucher) TouchKeys(ctx context.Context, _ map[string]time.Time) error {
+	h.mu.Lock()
+	h.calls++
+	n := h.calls
+	h.mu.Unlock()
+	if n < h.hangFrom {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestShutdownFlushesShareOneDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		hangFrom int
+		drain    time.Duration
+		want     time.Duration // from the signal to stop returning
+		lost     string
+	}{
+		{"final flush after a short drain ends at the signal deadline", 2, 3 * time.Second, 10 * time.Second, "keys=1"},
+		{"hung signal flush leaves the final flush only the floor", 1, 3 * time.Second, 10*time.Second + finalFloor, "keys=2"},
+		{"long drain gets the floor", 1, time.Minute, time.Minute + finalFloor, "keys=2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &hungToucher{hangFrom: tc.hangFrom}
+				var buf bytes.Buffer
+				log := slog.New(slog.NewTextHandler(&buf, nil))
+				r := New(func() Toucher { return h }, log, Options{Interval: time.Hour, Timeout: 10 * time.Second})
+				ctx, cancel := context.WithCancel(t.Context())
+				stop := r.Start(ctx)
+				r.Used("a", t0)
+
+				start := time.Now()
+				cancel()
+				time.Sleep(tc.drain)
+				r.Used("b", t0)
+				stop()
+				if got := time.Since(start); got != tc.want {
+					t.Errorf("shutdown took %v after the signal, want %v", got, tc.want)
+				}
+				if h.calls != 2 {
+					t.Errorf("TouchKeys calls = %d, want the signal and final flushes", h.calls)
+				}
+				if !strings.Contains(buf.String(), "lost at shutdown") || !strings.Contains(buf.String(), tc.lost) {
+					t.Errorf("log = %q, want the unwritten uses reported lost with %s", buf.String(), tc.lost)
+				}
+			})
+		})
+	}
+}
+
+func TestFinalFlushFailureIsReportedLostNotRequeued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeToucher{err: errors.New("connection refused")}
+		r, buf := newRecorder(t, f, Options{Interval: time.Hour})
+		stop := r.Start(t.Context())
+
+		r.Used("a", t0)
+		stop()
+		log := buf.String()
+		if !strings.Contains(log, "lost at shutdown") || !strings.Contains(log, "connection refused") || !strings.Contains(log, "keys=1") {
+			t.Errorf("log = %q, want a Warn with the error and key count", log)
+		}
+		if n := strings.Count(log, "retrying"); n != 1 || len(f.calls()) != 2 {
+			t.Errorf("log = %q with %d TouchKeys calls, want only the signal flush to promise the final retry", log, len(f.calls()))
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if len(r.pending) != 0 {
+			t.Errorf("pending = %v, want nothing requeued after the final flush", r.pending)
+		}
+	})
+}
+
+func TestFinalFlushWithoutDatabaseReportsDrops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		r := New(func() Toucher { return nil }, log, Options{Interval: time.Hour, MaxPending: 1})
+		stop := r.Start(t.Context())
+
+		r.Used("a", t0)
+		r.Used("b", t0)
+		stop()
+		if !strings.Contains(buf.String(), "keys=1") || !strings.Contains(buf.String(), "dropped=1") {
+			t.Errorf("log = %q, want the lost keys and the drop count", buf.String())
+		}
+	})
 }

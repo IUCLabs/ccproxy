@@ -68,11 +68,14 @@ func (r *Recorder) Used(id string, at time.Time) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.merge(id, at)
+	if !r.merge(id, at) {
+		r.dropped++
+	}
 }
 
-// merge keeps the later of at and any pending time for id. r.mu must be held.
-func (r *Recorder) merge(id string, at time.Time) {
+// merge keeps the later of at and any pending time for id, reporting false
+// when id is new and pending is full. r.mu must be held.
+func (r *Recorder) merge(id string, at time.Time) bool {
 	old, ok := r.pending[id]
 	switch {
 	case ok:
@@ -82,19 +85,28 @@ func (r *Recorder) merge(id string, at time.Time) {
 	case len(r.pending) < r.opts.MaxPending:
 		r.pending[id] = at
 	default:
-		r.dropped++
+		return false
 	}
+	return true
 }
 
 // requeueChunk bounds keys merged per hold of r.mu so Used is not stalled.
 var requeueChunk = 1000
 
-// Flush writes the pending uses. A failed batch is put back for the next
-// flush, as far as MaxPending allows.
+// finalFloor is the least time the post-drain flush gets once the shared
+// shutdown deadline has passed, so uses made during a long drain still land.
+const finalFloor = 2 * time.Second
+
+// Flush writes the pending uses, waiting at most Timeout. A failed batch is
+// put back for the next flush, as far as MaxPending allows.
 func (r *Recorder) Flush(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
+	defer cancel()
 	r.flush(ctx, false)
 }
 
+// flush writes the pending uses within ctx. A final flush has no next flush,
+// so a failed batch is reported lost rather than put back.
 func (r *Recorder) flush(ctx context.Context, final bool) {
 	// fetched before r.mu, which every authenticated request needs
 	t := r.toucher()
@@ -106,8 +118,8 @@ func (r *Recorder) flush(ctx context.Context, final bool) {
 	}
 	if t == nil {
 		r.mu.Unlock()
-		if final && len(batch) > 0 {
-			r.log.Warn("key last-used updates lost at shutdown: database not open", "keys", len(batch))
+		if final {
+			r.log.Warn("key last-used updates lost at shutdown: database not open", "keys", len(batch), "dropped", dropped)
 		} else {
 			r.log.Debug("key last-used flush skipped: database not open", "pending", len(batch))
 		}
@@ -122,9 +134,12 @@ func (r *Recorder) flush(ctx context.Context, final bool) {
 	if len(batch) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.opts.Timeout)
-	defer cancel()
-	if err := t.TouchKeys(ctx, batch); err != nil {
+	err := t.TouchKeys(ctx, batch)
+	switch {
+	case err == nil:
+	case final:
+		r.log.Warn("key last-used updates lost at shutdown: final flush failed", "err", err, "keys", len(batch))
+	default:
 		r.log.Warn("key last-used flush failed; retrying next flush", "err", err, "keys", len(batch))
 		r.requeue(batch)
 	}
@@ -134,27 +149,37 @@ func (r *Recorder) flush(ctx context.Context, final bool) {
 // the MaxPending cap.
 func (r *Recorder) requeue(batch map[string]time.Time) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if len(r.pending) == 0 {
 		r.pending = batch
+		r.mu.Unlock()
 		return
 	}
-	n := 0
+	n, lost := 0, 0
 	for id, at := range batch {
-		r.merge(id, at)
+		if !r.merge(id, at) {
+			lost++
+		}
 		if n++; n%requeueChunk == 0 {
 			r.mu.Unlock()
 			r.mu.Lock()
 		}
 	}
+	r.mu.Unlock()
+	if lost > 0 {
+		r.log.Warn("key last-used retries dropped: pending full of newer uses", "dropped", lost, "max_pending", r.opts.MaxPending)
+	}
 }
 
 // Start flushes every Interval and once when ctx is done; the returned stop
-// flushes once more, so uses up to shutdown are kept, and waits for it. The
-// caller stops it before closing the store.
+// flushes once more, so uses up to shutdown are kept, and waits for it. Both
+// shutdown flushes share one deadline, Timeout after ctx ends, except that the
+// last gets at least finalFloor; so stop returns by the later of that deadline
+// and finalFloor after it is called. The caller stops it before closing the
+// store.
 func (r *Recorder) Start(ctx context.Context) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	var deadline time.Time
 	go func() {
 		defer close(done)
 		t := time.NewTicker(r.opts.Interval)
@@ -162,8 +187,11 @@ func (r *Recorder) Start(ctx context.Context) (stop func()) {
 		for {
 			select {
 			case <-ctx.Done():
+				deadline = time.Now().Add(r.opts.Timeout)
 				// write uses from before shutdown now rather than after the drain
-				r.Flush(context.WithoutCancel(ctx))
+				fctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+				r.flush(fctx, false)
+				cancel()
 				return
 			case <-t.C:
 				r.Flush(ctx)
@@ -173,7 +201,13 @@ func (r *Recorder) Start(ctx context.Context) (stop func()) {
 	return func() {
 		cancel()
 		<-done
+		d := deadline
+		if floor := time.Now().Add(min(finalFloor, r.opts.Timeout)); floor.After(d) {
+			d = floor
+		}
 		// the parent context is cancelled by shutdown, but the last batch must still land
-		r.flush(context.WithoutCancel(ctx), true)
+		fctx, cancelFlush := context.WithDeadline(context.WithoutCancel(ctx), d)
+		defer cancelFlush()
+		r.flush(fctx, true)
 	}
 }
