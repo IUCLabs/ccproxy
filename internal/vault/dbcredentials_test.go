@@ -207,3 +207,13 @@ func TestCredentialsNeverRevealPassword(t *testing.T) {
 		t.Errorf("Password() = %q, want the password", got)
 	}
 }
+
+func TestNewCredentials(t *testing.T) {
+	c := NewCredentials("app", "pw")
+	if c.Username != "app" || c.Password() != "pw" {
+		t.Errorf("NewCredentials = %q/%q", c.Username, c.Password())
+	}
+	if strings.Contains(fmt.Sprintf("%+v", c), "pw") {
+		t.Error("formatted credentials hold the password")
+	}
+}

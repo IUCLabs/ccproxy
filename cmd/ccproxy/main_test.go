@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,9 +17,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/ccproxy/internal/server"
 )
 
 const runMainEnv = "CCPROXY_TEST_RUN_MAIN"
@@ -32,13 +37,35 @@ func TestMain(m *testing.M) {
 }
 
 func run(ctx context.Context, args ...string) (string, error) {
-	var out bytes.Buffer
-	root := newRootCmd()
-	root.SetOut(&out)
-	root.SetErr(&out)
-	root.SetArgs(args)
-	err := root.ExecuteContext(ctx)
+	var out syncBuffer
+	err := runTo(ctx, &out, args...)
 	return out.String(), err
+}
+
+func runTo(ctx context.Context, out io.Writer, args ...string) error {
+	root := newRootCmd()
+	root.SetOut(out)
+	root.SetErr(out)
+	root.SetArgs(args)
+	return root.ExecuteContext(ctx)
+}
+
+// syncBuffer is a bytes.Buffer safe to read while the server writes to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func TestVersionFlag(t *testing.T) {
@@ -182,6 +209,49 @@ func TestServeRejectsBadConfig(t *testing.T) {
 	}
 }
 
+func TestServeRejectsDBWithoutVault(t *testing.T) {
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
+	t.Setenv("VAULT_ADDR", "")
+	t.Setenv("DB_HOST", "db.example.com")
+	t.Setenv("DB_NAME", "ccproxy")
+	const want = "DB_HOST is set but VAULT_ADDR is not"
+	if _, err := run(t.Context(), "serve"); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("serve err = %v, want the config error %q", err, want)
+	}
+}
+
+func TestRunServeStopsOpenerWhenServeFails(t *testing.T) {
+	var attempts atomic.Int32
+	db := newDBOpener(func(context.Context) (dbStore, error) {
+		attempts.Add(1)
+		return nil, errors.New("connection refused")
+	}, slog.New(slog.DiscardHandler))
+	db.minBackoff, db.maxBackoff = time.Hour, time.Hour
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- runServe(t.Context(), nil, db, func(ctx context.Context) error {
+			for attempts.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			return server.Serve(ctx, ln, http.NotFoundHandler(), server.Options{})
+		})
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("runServe returned nil, want the listener error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runServe hung after serve failed while the database was retrying")
+	}
+}
+
 func TestServeRequiresDevTokenWithoutVault(t *testing.T) {
 	dev := filepath.Join(t.TempDir(), "dev.json")
 	content := `{"subscription":{"name":"user@example.com"},"key_sha256":["` + strings.Repeat("0", 64) + `"]}`
@@ -298,5 +368,91 @@ func TestServeRejectsDevTokenWithVault(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "sk-ant-oat01-example") || strings.Contains(err.Error(), "user@example.com") {
 		t.Errorf("error %q leaks the dev config", err)
+	}
+}
+
+func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
+	var dbReads atomic.Int32
+	vaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/auth/kubernetes/login":
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"vault-token","lease_duration":600}}`)
+		case r.URL.Path == "/v1/kv/data/service/ccproxy/postgres" && r.Header.Get("X-Vault-Token") == "vault-token":
+			dbReads.Add(1)
+			_, _ = io.WriteString(w, `{"data":{"data":{"username":"ccproxy","password":"example-password"}}}`)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"errors":["permission denied"]}`)
+		}
+	}))
+	defer vaultSrv.Close()
+
+	dir := t.TempDir()
+	dev := filepath.Join(dir, "dev.json")
+	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com"},"key_sha256":["`+strings.Repeat("0", 64)+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jwt := filepath.Join(dir, "jwt")
+	if err := os.WriteFile(jwt, []byte("example-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	free := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		return ln.Addr().String()
+	}
+	addr := free()
+	_, dbPort, _ := net.SplitHostPort(free())
+	for k, v := range map[string]string{
+		"LISTEN_ADDR": addr, "DEV_CONFIG_FILE": dev,
+		"VAULT_ADDR": vaultSrv.URL, "VAULT_ALLOW_INSECURE_HTTP": "true", "VAULT_K8S_TOKEN_PATH": jwt, "VAULT_TOKEN": "", "VAULT_NAMESPACE": "",
+		"VAULT_MAX_RETRIES": "0", "VAULT_AGENT_ADDR": "", "VAULT_CACERT": "", "VAULT_K8S_MOUNT": "",
+		"VAULT_DB_CREDENTIALS_PATH": "service/ccproxy/postgres",
+		"DB_HOST":                   "127.0.0.1", "DB_PORT": dbPort, "DB_NAME": "ccproxy", "DB_SSLMODE": "disable",
+	} {
+		t.Setenv(k, v)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	var out syncBuffer
+	go func() { done <- runTo(ctx, &out, "serve") }()
+
+	get := func(path string) (int, string) {
+		resp, err := http.Get("http://" + addr + path)
+		if err != nil {
+			return 0, err.Error()
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(body)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if code, _ := get("/healthz"); code == http.StatusOK && dbReads.Load() > 0 && strings.Contains(out.String(), "database open failed") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("healthz not 200 or database open failure not logged within 10s of start")
+		}
+	}
+	if code, body := get("/readyz"); code != http.StatusServiceUnavailable || !strings.Contains(body, "database") {
+		t.Errorf("readyz = %d %q, want 503 naming the database", code, body)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop while the database was down")
+	}
+	if strings.Contains(out.String(), "example-password") {
+		t.Errorf("log holds the password: %s", out.String())
 	}
 }

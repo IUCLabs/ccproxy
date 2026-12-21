@@ -135,3 +135,76 @@ func TestLoadRejectsBadVaultInsecureFlag(t *testing.T) {
 		t.Errorf("Load() err = %v", err)
 	}
 }
+
+func clearDBEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"DB_HOST", "DB_PORT", "DB_NAME", "DB_SSLMODE", "VAULT_ADDR", "VAULT_DB_CREDENTIALS_PATH"} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestLoadDBDisabledByDefault(t *testing.T) {
+	clearDBEnv(t)
+	got := load(t).DB
+	want := DB{Port: 5432, SSLMode: "verify-full"}
+	if got != want || got.Enabled() {
+		t.Errorf("DB = %+v (enabled %v), want %+v disabled", got, got.Enabled(), want)
+	}
+}
+
+func TestLoadDB(t *testing.T) {
+	clearDBEnv(t)
+	for k, v := range map[string]string{
+		"DB_HOST": "db.example.com", "DB_PORT": "6432", "DB_NAME": "ccproxy", "DB_SSLMODE": "require",
+		"VAULT_ADDR": "https://vault.example.com:8200", "VAULT_DB_CREDENTIALS_PATH": "ccproxy/db",
+	} {
+		t.Setenv(k, v)
+	}
+	got := load(t).DB
+	want := DB{Host: "db.example.com", Port: 6432, Name: "ccproxy", SSLMode: "require"}
+	if got != want || !got.Enabled() {
+		t.Errorf("DB = %+v (enabled %v), want %+v enabled", got, got.Enabled(), want)
+	}
+}
+
+func TestLoadRejectsBadDB(t *testing.T) {
+	enabled := map[string]string{
+		"DB_HOST": "db.example.com", "DB_NAME": "ccproxy",
+		"VAULT_ADDR": "https://vault.example.com:8200", "VAULT_DB_CREDENTIALS_PATH": "ccproxy/db",
+	}
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"port not a number", map[string]string{"DB_PORT": "pg"}, "DB_PORT"},
+		{"port zero", map[string]string{"DB_PORT": "0"}, "DB_PORT"},
+		{"port too large", map[string]string{"DB_PORT": "65536"}, "DB_PORT"},
+		{"unknown sslmode", map[string]string{"DB_SSLMODE": "on"}, "DB_SSLMODE"},
+		{"sslmode checked while disabled", map[string]string{"DB_HOST": "", "DB_SSLMODE": "VERIFY-FULL"}, "DB_SSLMODE"},
+		{"no name", map[string]string{"DB_NAME": ""}, "DB_NAME is required"},
+		{"no vault", map[string]string{"VAULT_ADDR": ""}, "VAULT_ADDR is not"},
+		{"no credentials path", map[string]string{"VAULT_DB_CREDENTIALS_PATH": ""}, "VAULT_DB_CREDENTIALS_PATH is not"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearDBEnv(t)
+			for k, v := range enabled {
+				t.Setenv(k, v)
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Load() err = %v, want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadDBNeedsNothingElseWhenDisabled(t *testing.T) {
+	clearDBEnv(t)
+	t.Setenv("DB_NAME", "ccproxy")
+	if c := load(t); c.DB.Enabled() {
+		t.Errorf("DB enabled without DB_HOST: %+v", c.DB)
+	}
+}

@@ -249,6 +249,11 @@ type Credentials struct {
 	password *string
 }
 
+// NewCredentials returns Credentials holding username and password.
+func NewCredentials(username, password string) Credentials {
+	return Credentials{Username: username, password: &password}
+}
+
 // Password returns the password.
 func (c Credentials) Password() string {
 	if c.password == nil {
@@ -284,8 +289,7 @@ func (c *Client) DBCredentials(ctx context.Context) (Credentials, error) {
 	if err != nil {
 		return Credentials{}, fmt.Errorf("db credentials: %w", err)
 	}
-	password := v[1]
-	return Credentials{Username: v[0], password: &password}, nil
+	return NewCredentials(v[0], v[1]), nil
 }
 
 // subscriptionPath is unescaped: the client escapes the URL path, and the

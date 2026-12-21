@@ -4,8 +4,8 @@ Anthropic-compatible proxy that issues virtual API keys backed by Claude subscri
 
 **Status:** early development. The proxy forwards requests for one subscription
 and a fixed set of keys from a development config file. A Postgres store for
-subscriptions, roles and keys exists but is not wired in yet. Setup-tokens can
-come from Vault instead of the config file. Key issuance is not implemented yet.
+subscriptions, roles and keys is opened at startup when configured but not used
+for requests yet. Setup-tokens can come from Vault instead of the config file. Key issuance is not implemented yet.
 
 Claude Code is the only supported client. ccproxy never changes a request's
 identity, user agent or system prompt.
@@ -33,7 +33,9 @@ error responses, passes through unchanged. Bodies and credentials are never
 logged.
 
 Every other path returns 404. `/readyz` returns 503 while no key source is
-configured, or until the first Vault login succeeds when Vault is configured. On SIGINT or SIGTERM the server stops accepting connections and
+configured, until the first Vault login succeeds when Vault is configured, or
+while the database is not open or does not answer a ping when `DB_HOST` is set.
+On SIGINT or SIGTERM the server stops accepting connections and
 waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
 finish. A second signal ends it at once. In Kubernetes, set
 `terminationGracePeriodSeconds` a little above `DRAIN_TIMEOUT`.
@@ -59,9 +61,24 @@ body; only the shutdown drain can end a stream early.
 | `VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Service-account JWT, re-read at each login; point it at a projected token if the role checks the audience |
 | `VAULT_KV_MOUNT` | `kv` | KV v2 mount |
 | `VAULT_SUBSCRIPTIONS_PATH` | `service/ccproxy/subscriptions` | KV path holding one secret per subscription, field `oauth_token` |
-| `VAULT_DB_CREDENTIALS_PATH` | unset | Optional KV path of the Postgres credentials, fields `username` and `password`; must not be under `VAULT_SUBSCRIPTIONS_PATH`. Not used yet |
+| `VAULT_DB_CREDENTIALS_PATH` | unset | Optional KV path of the Postgres credentials, fields `username` and `password`; must not be under `VAULT_SUBSCRIPTIONS_PATH`. Required when `DB_HOST` is set |
 | `VAULT_CACHE_TTL` | `5m` | How long a secret read from Vault is reused |
 | `VAULT_REQUEST_TIMEOUT` | `10s` | Longest wait for one Vault login or secret read, retries included |
+| `DB_HOST` | unset | Postgres host; set it to open the store. Needs `VAULT_ADDR` and `VAULT_DB_CREDENTIALS_PATH` |
+| `DB_PORT` | `5432` | Postgres port |
+| `DB_NAME` | unset | Database name; required when `DB_HOST` is set |
+| `DB_SSLMODE` | `verify-full` | libpq `sslmode`; set `PGSSLROOTCERT` to trust a private CA |
+
+### Database
+
+When `DB_HOST` is set, ccproxy reads the username and password from Vault,
+connects and applies migrations in the background, retrying with backoff from
+1 second up to 30 seconds, so `/healthz` answers at once and a database outage
+does not restart the process. Each retry asks for the credentials again, so a
+password rotated during an outage is used once `VAULT_CACHE_TTL` expires. A
+password rotated in Vault is not picked up by an already open pool; restart
+ccproxy after rotating it.
+Each attempt, migrations included, is cut off after 2 minutes and retried.
 
 ### Vault
 
