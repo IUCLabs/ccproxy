@@ -1,0 +1,596 @@
+package vault
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/IUCLabs/ccproxy/internal/config"
+)
+
+const (
+	testJWT  = "eyJhbGciOiJSUzI1NiJ9.test-jwt"
+	testName = "user@example.com"
+	setupTok = "sk-ant-oat01-example"
+	kvPrefix = "/v1/kv/data/service/ccproxy/subscriptions/"
+)
+
+type fakeVault struct {
+	t *testing.T
+
+	mu         sync.Mutex
+	lease      int
+	logins     int
+	loginFail  int
+	tokens     map[string]bool
+	secrets    map[string]map[string]any
+	deleted    map[string]bool
+	kvStatus   int
+	denyAll    bool
+	reads      int
+	requestURI []string
+}
+
+func newFakeVault(t *testing.T) (*fakeVault, *httptest.Server) {
+	f := &fakeVault{t: t, lease: 600, tokens: map[string]bool{}, secrets: map[string]map[string]any{}, deleted: map[string]bool{}}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return f, srv
+}
+
+func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case r.Method == http.MethodPut || r.Method == http.MethodPost:
+		f.serveLogin(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/kv/data/"):
+		f.reads++
+		f.requestURI = append(f.requestURI, r.RequestURI)
+		if f.kvStatus != 0 {
+			writeJSON(w, f.kvStatus, map[string]any{"errors": []string{"boom"}})
+			return
+		}
+		if f.denyAll || !f.tokens[r.Header.Get("X-Vault-Token")] {
+			writeJSON(w, http.StatusForbidden, map[string]any{"errors": []string{"permission denied"}})
+			return
+		}
+		if f.deleted[r.URL.Path] {
+			writeJSON(w, http.StatusNotFound, map[string]any{"data": map[string]any{"data": nil, "metadata": map[string]any{"version": 2}}})
+			return
+		}
+		data, ok := f.secrets[r.URL.Path]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"errors": []string{}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"data": data, "metadata": map[string]any{"version": 1}}})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeVault) serveLogin(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/v1/auth/kubernetes/example/login" {
+		f.t.Errorf("login path = %q", r.URL.Path)
+	}
+	if h := r.Header.Get("X-Vault-Token"); h != "" {
+		f.t.Errorf("login sent a token %q", h)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		f.t.Errorf("login body: %v", err)
+	}
+	if body["role"] != "ccproxy" || body["jwt"] != testJWT {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"errors": []string{"invalid role or jwt"}})
+		return
+	}
+	f.logins++
+	if f.loginFail > 0 {
+		f.loginFail--
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"errors": []string{"unavailable"}})
+		return
+	}
+	tok := fmt.Sprintf("hvs.token-%d", f.logins)
+	f.tokens[tok] = true
+	writeJSON(w, http.StatusOK, map[string]any{"auth": map[string]any{"client_token": tok, "lease_duration": f.lease, "renewable": true}})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (f *fakeVault) put(name string, data map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.secrets[kvPrefix+name] = data
+}
+
+func (f *fakeVault) set(fn func(f *fakeVault)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+func (f *fakeVault) counts() (logins, reads int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.logins, f.reads
+}
+
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
+func isolateEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"VAULT_NAMESPACE", "VAULT_CACERT", "VAULT_CAPATH", "VAULT_AGENT_ADDR", "VAULT_SKIP_VERIFY", "VAULT_CLIENT_TIMEOUT", "VAULT_RATE_LIMIT", "VAULT_SRV_LOOKUP", "VAULT_HTTP_PROXY", "VAULT_PROXY_ADDR"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("VAULT_MAX_RETRIES", "0")
+	t.Setenv("VAULT_TOKEN", "hvs.ambient-token-must-be-ignored")
+}
+
+func testConfig(t *testing.T, addr string) config.Vault {
+	t.Helper()
+	jwt := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(jwt, []byte(testJWT+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return config.Vault{
+		Addr:              addr,
+		K8sRole:           config.DefaultVaultK8sRole,
+		K8sMount:          "kubernetes/example",
+		TokenPath:         jwt,
+		KVMount:           config.DefaultVaultKVMount,
+		SubscriptionsPath: config.DefaultVaultSubscriptionsPath,
+		DBCredentialsPath: "kubernetes/namespace/example/default/postgres-credentials",
+		CacheTTL:          5 * time.Minute,
+		AllowInsecureHTTP: true,
+	}
+}
+
+func newClient(t *testing.T, cfg config.Vault, log *slog.Logger) (*Client, *clock) {
+	t.Helper()
+	c, err := New(cfg, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk := &clock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	c.now = clk.now
+	return c, clk
+}
+
+func setup(t *testing.T) (*fakeVault, *Client, *clock) {
+	t.Helper()
+	isolateEnv(t)
+	f, srv := newFakeVault(t)
+	c, clk := newClient(t, testConfig(t, srv.URL), nil)
+	return f, c, clk
+}
+
+func TestTokenLogsInAndReadsSetupToken(t *testing.T) {
+	f, c, _ := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if err := c.Ready(); err == nil {
+		t.Fatal("Ready() = nil before any login")
+	}
+
+	got, err := c.Token(t.Context(), testName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != setupTok {
+		t.Errorf("Token() = %q, want %q", got, setupTok)
+	}
+	if err := c.Ready(); err != nil {
+		t.Errorf("Ready() after login = %v", err)
+	}
+	if logins, reads := f.counts(); logins != 1 || reads != 1 {
+		t.Errorf("logins, reads = %d, %d, want 1, 1", logins, reads)
+	}
+}
+
+func TestTokenEscapesNameInPath(t *testing.T) {
+	for _, tc := range []struct{ name, wantURI string }{
+		{testName, kvPrefix + "user@example.com"},
+		{"a b?c#d%e", kvPrefix + "a%20b%3Fc%23d%25e"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c, _ := setup(t)
+			f.put(tc.name, map[string]any{"oauth_token": setupTok})
+			if _, err := c.Token(t.Context(), tc.name); err != nil {
+				t.Fatal(err)
+			}
+			if f.requestURI[0] != tc.wantURI {
+				t.Errorf("request URI = %q, want %q", f.requestURI[0], tc.wantURI)
+			}
+		})
+	}
+}
+
+func TestTokenRejectsInvalidNamesWithoutCallingVault(t *testing.T) {
+	for _, name := range []string{"", ".", "..", "a/b", "../kv", " padded "} {
+		f, c, _ := setup(t)
+		_, err := c.Token(t.Context(), name)
+		if err == nil {
+			t.Errorf("Token(%q) succeeded", name)
+			continue
+		}
+		if name != "" && strings.Contains(err.Error(), name) {
+			t.Errorf("error %q echoes the name", err)
+		}
+		if logins, reads := f.counts(); logins+reads != 0 {
+			t.Errorf("Token(%q) called Vault", name)
+		}
+	}
+}
+
+func TestTokenSecretErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		prep func(f *fakeVault)
+		want error
+	}{
+		{"missing secret", func(*fakeVault) {}, ErrNotFound},
+		{"deleted version", func(f *fakeVault) { f.deleted[kvPrefix+testName] = true }, ErrNotFound},
+		{"missing field", func(f *fakeVault) { f.secrets[kvPrefix+testName] = map[string]any{"other": "x"} }, ErrMissingField},
+		{"empty field", func(f *fakeVault) { f.secrets[kvPrefix+testName] = map[string]any{"oauth_token": ""} }, ErrMissingField},
+		{"non-string field", func(f *fakeVault) { f.secrets[kvPrefix+testName] = map[string]any{"oauth_token": 42} }, ErrMissingField},
+		{"server error", func(f *fakeVault) { f.kvStatus = http.StatusBadGateway }, ErrUnavailable},
+		{"rate limited", func(f *fakeVault) { f.kvStatus = http.StatusTooManyRequests }, ErrUnavailable},
+		{"always denied", func(f *fakeVault) { f.denyAll = true }, ErrDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c, _ := setup(t)
+			f.set(tc.prep)
+			_, err := c.Token(t.Context(), testName)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			assertNoLeak(t, err.Error())
+		})
+	}
+}
+
+func assertNoLeak(t *testing.T, s string) {
+	t.Helper()
+	for _, secret := range []string{testName, "user", "example.com", setupTok, testJWT, "hvs."} {
+		if strings.Contains(s, secret) {
+			t.Errorf("%q contains %q", s, secret)
+		}
+	}
+}
+
+func TestTransportErrorNeverLeaksNameOrToken(t *testing.T) {
+	isolateEnv(t)
+	f, srv := newFakeVault(t)
+	var logs bytes.Buffer
+	c, clk := newClient(t, testConfig(t, srv.URL), slog.New(slog.NewTextHandler(&logs, nil)))
+	// a day-long lease keeps the failures on the KV read, whose URL holds the name
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+	clk.advance(10 * time.Minute)
+
+	got, err := c.Token(t.Context(), testName)
+	if err != nil || got != setupTok {
+		t.Fatalf("stale Token() = %q, %v; want the cached token", got, err)
+	}
+	clk.advance(2 * time.Hour)
+	_, err = c.Token(t.Context(), testName)
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	assertNoLeak(t, err.Error())
+	if !strings.Contains(logs.String(), "serving cached vault secret") {
+		t.Errorf("no stale warning in logs %q", logs.String())
+	}
+	assertNoLeak(t, logs.String())
+}
+
+func TestCacheServesWithinTTLAndRefreshesAfter(t *testing.T) {
+	f, c, clk := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	for range 3 {
+		if _, err := c.Token(t.Context(), testName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, reads := f.counts(); reads != 1 {
+		t.Fatalf("reads within TTL = %d, want 1", reads)
+	}
+
+	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	clk.advance(5*time.Minute + time.Second)
+	got, err := c.Token(t.Context(), testName)
+	if err != nil || got != "sk-ant-oat01-rotated" {
+		t.Fatalf("Token() after TTL = %q, %v", got, err)
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads after TTL = %d, want 2", reads)
+	}
+}
+
+func TestInvalidateForcesRead(t *testing.T) {
+	f, c, _ := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	c.Invalidate(testName)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2", reads)
+	}
+}
+
+func TestDeletedSecretIsNotServedStale(t *testing.T) {
+	f, c, clk := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeVault) { delete(f.secrets, kvPrefix+testName) })
+	clk.advance(6 * time.Minute)
+	if _, err := c.Token(t.Context(), testName); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	f.set(func(f *fakeVault) { f.kvStatus = http.StatusServiceUnavailable })
+	if _, err := c.Token(t.Context(), testName); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("err = %v, want ErrUnavailable with no stale entry left", err)
+	}
+}
+
+func TestConcurrentTokenCallsShareOneRead(t *testing.T) {
+	f, c, _ := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
+				t.Errorf("Token() = %q, %v", got, err)
+			}
+		})
+	}
+	wg.Wait()
+	if logins, reads := f.counts(); logins != 1 || reads != 1 {
+		t.Errorf("logins, reads = %d, %d, want 1, 1", logins, reads)
+	}
+}
+
+func TestReloginWhenTokenRevoked(t *testing.T) {
+	f, c, _ := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeVault) { f.tokens = map[string]bool{} })
+	c.Invalidate(testName)
+
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatalf("Token() after revocation = %v", err)
+	}
+	if logins, reads := f.counts(); logins != 2 || reads != 3 {
+		t.Errorf("logins, reads = %d, %d, want 2, 3", logins, reads)
+	}
+}
+
+func TestReloginWhenTokenExpires(t *testing.T) {
+	f, c, clk := setup(t)
+	f.set(func(f *fakeVault) { f.lease = 60 })
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(50 * time.Second)
+	c.Invalidate(testName)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	if logins, _ := f.counts(); logins != 1 {
+		t.Fatalf("logins before expiry = %d, want 1", logins)
+	}
+
+	clk.advance(5 * time.Second)
+	c.Invalidate(testName)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	if logins, reads := f.counts(); logins != 2 || reads != 3 {
+		t.Errorf("logins, reads = %d, %d, want 2, 3", logins, reads)
+	}
+}
+
+func TestLoginErrors(t *testing.T) {
+	t.Run("bad jwt names the check, not the jwt", func(t *testing.T) {
+		isolateEnv(t)
+		_, srv := newFakeVault(t)
+		cfg := testConfig(t, srv.URL)
+		if err := os.WriteFile(cfg.TokenPath, []byte("wrong-"+testJWT), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, _ := newClient(t, cfg, nil)
+		_, err := c.Token(t.Context(), testName)
+		if err == nil || !strings.Contains(err.Error(), "HTTP 400: invalid role or jwt") {
+			t.Fatalf("err = %v", err)
+		}
+		assertNoLeak(t, err.Error())
+		if c.Ready() == nil {
+			t.Error("Ready() = nil after a failed login")
+		}
+	})
+	t.Run("empty jwt file", func(t *testing.T) {
+		isolateEnv(t)
+		cfg := testConfig(t, "http://127.0.0.1:1")
+		if err := os.WriteFile(cfg.TokenPath, []byte("\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, _ := newClient(t, cfg, nil)
+		if _, err := c.Token(t.Context(), testName); err == nil || !strings.Contains(err.Error(), "is empty") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("missing jwt file", func(t *testing.T) {
+		isolateEnv(t)
+		cfg := testConfig(t, "http://127.0.0.1:1")
+		cfg.TokenPath = filepath.Join(t.TempDir(), "absent")
+		c, _ := newClient(t, cfg, nil)
+		if _, err := c.Token(t.Context(), testName); err == nil || !strings.Contains(err.Error(), "read service-account token") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestDBCredentials(t *testing.T) {
+	f, c, _ := setup(t)
+	f.set(func(f *fakeVault) {
+		f.secrets["/v1/kv/data/kubernetes/namespace/example/default/postgres-credentials"] = map[string]any{"username": "ccproxy", "password": "pw-example"}
+	})
+	creds, err := c.DBCredentials(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds != (Credentials{Username: "ccproxy", Password: "pw-example"}) {
+		t.Errorf("creds = %+v", creds)
+	}
+	var logs bytes.Buffer
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("db", "creds", creds)
+	if strings.Contains(logs.String(), "pw-example") || !strings.Contains(logs.String(), "ccproxy") {
+		t.Errorf("log = %q", logs.String())
+	}
+
+	f.set(func(f *fakeVault) {
+		f.secrets["/v1/kv/data/kubernetes/namespace/example/default/postgres-credentials"] = map[string]any{"username": "ccproxy"}
+	})
+	c.cache = map[string]entry{}
+	if _, err := c.DBCredentials(t.Context()); !errors.Is(err, ErrMissingField) || !strings.Contains(err.Error(), "password") {
+		t.Errorf("err = %v, want ErrMissingField naming password", err)
+	}
+
+	c.cfg.DBCredentialsPath = ""
+	if _, err := c.DBCredentials(t.Context()); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("err = %v, want ErrNotConfigured", err)
+	}
+}
+
+func TestRunLogsInAndRefreshesBeforeExpiry(t *testing.T) {
+	isolateEnv(t)
+	f, srv := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 1; f.loginFail = 1 })
+	c, err := New(testConfig(t, srv.URL), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		logins, _ := f.counts()
+		if logins >= 3 && c.Ready() == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 10s: logins = %d, ready = %v; want a failed, a successful and a refresh login", logins, c.Ready())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestRunStopsWhenCancelled(t *testing.T) {
+	isolateEnv(t)
+	c, err := New(testConfig(t, "http://127.0.0.1:1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestNewValidatesConfig(t *testing.T) {
+	isolateEnv(t)
+	for _, tc := range []struct {
+		name string
+		mut  func(*config.Vault)
+		want string
+	}{
+		{"no scheme", func(c *config.Vault) { c.Addr = "vault.example.com:8200" }, "VAULT_ADDR"},
+		{"ftp", func(c *config.Vault) { c.Addr = "ftp://vault.example.com" }, "VAULT_ADDR"},
+		{"http without opt-in", func(c *config.Vault) {
+			c.Addr, c.AllowInsecureHTTP = "http://vault.example.com:8200", false
+		}, "use https or set VAULT_ALLOW_INSECURE_HTTP=true"},
+		{"no role", func(c *config.Vault) { c.K8sRole = "" }, "VAULT_K8S_ROLE"},
+		{"no jwt path", func(c *config.Vault) { c.TokenPath = "" }, "VAULT_K8S_TOKEN_PATH"},
+		{"zero ttl", func(c *config.Vault) { c.CacheTTL = 0 }, "cache TTL"},
+		{"dot mount", func(c *config.Vault) { c.K8sMount = "kubernetes/../token" }, "VAULT_K8S_MOUNT"},
+		{"empty kv", func(c *config.Vault) { c.KVMount = "" }, "VAULT_KV_MOUNT"},
+		{"query in path", func(c *config.Vault) { c.SubscriptionsPath = "a?b" }, "VAULT_SUBSCRIPTIONS_PATH"},
+		{"double slash", func(c *config.Vault) { c.DBCredentialsPath = "a//b" }, "VAULT_DB_CREDENTIALS_PATH"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t, "https://vault.example.com:8200")
+			tc.mut(&cfg)
+			if _, err := New(cfg, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("New() err = %v, want one mentioning %s", err, tc.want)
+			}
+		})
+	}
+	cfg := testConfig(t, "https://vault.example.com:8200")
+	cfg.AllowInsecureHTTP = false
+	if _, err := New(cfg, nil); err != nil {
+		t.Errorf("https without opt-in: New() = %v", err)
+	}
+	cfg.Addr, cfg.AllowInsecureHTTP = "http://vault.example.com:8200", true
+	if _, err := New(cfg, nil); err != nil {
+		t.Errorf("http with opt-in: New() = %v", err)
+	}
+	cfg.KVMount, cfg.DBCredentialsPath = "/kv/", ""
+	c, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("New() = %v", err)
+	}
+	if c.cfg.KVMount != "kv" {
+		t.Errorf("KVMount = %q, want slashes trimmed", c.cfg.KVMount)
+	}
+}

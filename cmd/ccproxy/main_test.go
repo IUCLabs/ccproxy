@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -162,6 +166,10 @@ func TestServeRejectsBadConfig(t *testing.T) {
 		{"missing dev config", "DEV_CONFIG_FILE", "/nonexistent/dev.json"},
 		{"bad upstream", "UPSTREAM_URL", "not-a-url"},
 		{"bad drain timeout", "DRAIN_TIMEOUT", "forever"},
+		{"bad vault addr", "VAULT_ADDR", "vault.example.com:8200"},
+		{"bad vault cache ttl", "VAULT_CACHE_TTL", "0s"},
+		{"http vault addr", "VAULT_ADDR", "http://vault.example.com:8200"},
+		{"bad insecure flag", "VAULT_ALLOW_INSECURE_HTTP", "maybe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
@@ -170,5 +178,102 @@ func TestServeRejectsBadConfig(t *testing.T) {
 				t.Fatal("serve succeeded")
 			}
 		})
+	}
+}
+
+func TestServeRequiresDevTokenWithoutVault(t *testing.T) {
+	dev := filepath.Join(t.TempDir(), "dev.json")
+	content := `{"subscription":{"name":"user@example.com"},"key_sha256":["` + strings.Repeat("0", 64) + `"]}`
+	if err := os.WriteFile(dev, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
+	t.Setenv("DEV_CONFIG_FILE", dev)
+	t.Setenv("VAULT_ADDR", "")
+	if _, err := run(t.Context(), "serve"); err == nil || !strings.Contains(err.Error(), "oauth_token is required") {
+		t.Fatalf("serve err = %v, want a missing oauth_token error", err)
+	}
+}
+
+func TestServeReadsSetupTokenFromVault(t *testing.T) {
+	const key = "sk-ccp-example"
+	vaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/v1/auth/kubernetes/login":
+			_, _ = io.WriteString(w, `{"auth":{"client_token":"vault-token","lease_duration":600}}`)
+		case r.URL.Path == "/v1/kv/data/service/ccproxy/subscriptions/user@example.com" && r.Header.Get("X-Vault-Token") == "vault-token":
+			_, _ = io.WriteString(w, `{"data":{"data":{"oauth_token":"sk-ant-oat01-from-vault"}}}`)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"errors":["permission denied"]}`)
+		}
+	}))
+	defer vaultSrv.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get("Authorization"))
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	sum := sha256.Sum256([]byte(key))
+	dev := filepath.Join(dir, "dev.json")
+	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com"},"key_sha256":["`+hex.EncodeToString(sum[:])+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jwt := filepath.Join(dir, "jwt")
+	if err := os.WriteFile(jwt, []byte("example-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	for k, v := range map[string]string{
+		"LISTEN_ADDR": addr, "UPSTREAM_URL": upstream.URL, "DEV_CONFIG_FILE": dev,
+		"VAULT_ADDR": vaultSrv.URL, "VAULT_ALLOW_INSECURE_HTTP": "true", "VAULT_K8S_TOKEN_PATH": jwt, "VAULT_TOKEN": "", "VAULT_NAMESPACE": "",
+		"VAULT_MAX_RETRIES": "0", "VAULT_AGENT_ADDR": "", "VAULT_CACERT": "", "VAULT_K8S_MOUNT": "",
+	} {
+		t.Setenv(k, v)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { _, err := run(ctx, "serve"); done <- err }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	}()
+
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		resp, err := http.Get("http://" + addr + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("readyz not 200 within 10s of start")
+		}
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "Bearer sk-ant-oat01-from-vault" {
+		t.Errorf("upstream saw %d %q, want the Vault setup-token", resp.StatusCode, body)
 	}
 }

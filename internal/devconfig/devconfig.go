@@ -19,7 +19,8 @@ import (
 // File is the on-disk JSON format.
 type File struct {
 	Subscription struct {
-		Name       string `json:"name"`
+		Name string `json:"name"`
+		// OAuthToken may be omitted when setup-tokens come from Vault.
 		OAuthToken string `json:"oauth_token"`
 	} `json:"subscription"`
 	// KeySHA256 lists the hex SHA-256 of each accepted virtual key.
@@ -58,8 +59,8 @@ func Load(path string) (*Static, error) {
 
 // New validates f and returns the Static it describes.
 func New(f File) (*Static, error) {
-	if f.Subscription.Name == "" || f.Subscription.OAuthToken == "" {
-		return nil, errors.New("subscription.name and subscription.oauth_token are required")
+	if f.Subscription.Name == "" {
+		return nil, errors.New("subscription.name is required")
 	}
 	if len(f.KeySHA256) == 0 {
 		return nil, errors.New("key_sha256 needs at least one entry")
@@ -87,9 +88,11 @@ func (s *Static) Authenticate(_ context.Context, key string) (proxy.Principal, e
 	return proxy.Principal{Subscription: s.subscription}, nil
 }
 
+// HasToken reports whether the file carries the subscription's oauth_token.
+func (s *Static) HasToken() bool { return s.token != "" }
+
 // Token implements proxy.TokenSource.
 func (s *Static) Token(_ context.Context, subscription string) (string, error) {
-	// only the zero value has an empty token; New requires one
 	if s.token == "" || subscription != s.subscription {
 		return "", errors.New("unknown subscription")
 	}
