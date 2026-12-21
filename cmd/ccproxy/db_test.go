@@ -14,16 +14,26 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/IUCLabs/ccproxy/internal/config"
+	"github.com/IUCLabs/ccproxy/internal/store"
 	"github.com/IUCLabs/ccproxy/internal/vault"
 )
 
 type fakeStore struct {
-	pingErr error
-	closed  atomic.Int32
+	pingErr   error
+	lookupErr error
+	closed    atomic.Int32
 }
 
 func (f *fakeStore) Ping(context.Context) error { return f.pingErr }
 func (f *fakeStore) Close()                     { f.closed.Add(1) }
+
+func (f *fakeStore) LookupKey(context.Context, []byte) (store.Key, error) {
+	return store.Key{Role: "agents"}, f.lookupErr
+}
+
+func (f *fakeStore) GetRole(context.Context, string) (store.Role, error) {
+	return store.Role{Name: "agents"}, f.lookupErr
+}
 
 type fakeCreds struct {
 	creds vault.Credentials
@@ -36,9 +46,21 @@ func (f *fakeCreds) DBCredentials(context.Context) (vault.Credentials, error) {
 	return f.creds, f.err
 }
 
-func vaultCreds(t *testing.T, user, password string) vault.Credentials {
+// runToOpen runs o until the store is open; the first watch tick stops it.
+func runToOpen(t *testing.T, o *dbOpener) {
 	t.Helper()
-	return vault.NewCredentials(user, password)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	retry := o.sleep
+	o.watchInterval = 1000 * time.Hour
+	o.sleep = func(ctx context.Context, d time.Duration) error {
+		if d == o.watchInterval {
+			cancel()
+			return context.Canceled
+		}
+		return retry(ctx, d)
+	}
+	o.Run(ctx)
 }
 
 func discardLog() *slog.Logger { return slog.New(slog.DiscardHandler) }
@@ -46,7 +68,7 @@ func discardLog() *slog.Logger { return slog.New(slog.DiscardHandler) }
 func TestDBDSNEscapesCredentials(t *testing.T) {
 	const user, password = "ccp@app", `p@ss:w/rd?#%& 'x"\`
 	cfg := config.DB{Host: "db.example.com", Port: 6432, Name: "ccproxy", SSLMode: "verify-full"}
-	dsn := dbDSN(cfg, vaultCreds(t, user, password))
+	dsn := dbDSN(cfg, vault.NewCredentials(user, password))
 	pc, err := pgconn.ParseConfig(dsn)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
@@ -61,7 +83,7 @@ func TestDBDSNEscapesCredentials(t *testing.T) {
 
 func TestOpenDBAttemptRedactsPassword(t *testing.T) {
 	const password = "s3cr/et@pw"
-	creds := &fakeCreds{creds: vaultCreds(t, "ccproxy", password)}
+	creds := &fakeCreds{creds: vault.NewCredentials("ccproxy", password)}
 	var gotDSN string
 	open := func(_ context.Context, dsn string, _ *slog.Logger) (dbStore, error) {
 		gotDSN = dsn
@@ -113,10 +135,7 @@ func TestOpenDBAttemptCredentialError(t *testing.T) {
 func TestDBOpenerRetriesWithBackoff(t *testing.T) {
 	s := &fakeStore{}
 	var attempts int
-	open := func(ctx context.Context) (dbStore, error) {
-		if _, ok := ctx.Deadline(); !ok {
-			t.Error("attempt has no deadline")
-		}
+	open := func(context.Context) (dbStore, error) {
 		attempts++
 		if attempts < 6 {
 			return nil, errors.New("connection refused")
@@ -133,7 +152,7 @@ func TestDBOpenerRetriesWithBackoff(t *testing.T) {
 		return nil
 	}
 	o.minBackoff, o.maxBackoff = time.Second, 5*time.Second
-	o.Run(t.Context())
+	runToOpen(t, o)
 
 	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second}
 	if len(waits) != len(want) {
@@ -214,7 +233,7 @@ func TestDBOpenerCancelsSlowAttemptOnShutdown(t *testing.T) {
 func TestDBOpenerReadyPing(t *testing.T) {
 	s := &fakeStore{pingErr: errors.New("server closed the connection")}
 	o := newDBOpener(func(context.Context) (dbStore, error) { return s, nil }, discardLog())
-	o.Run(t.Context())
+	runToOpen(t, o)
 	if err := o.Ready(); !errors.Is(err, errDBUnreachable) {
 		t.Errorf("Ready() = %v, want errDBUnreachable", err)
 	}
@@ -231,12 +250,12 @@ func TestDBOpenerReadyPing(t *testing.T) {
 func TestDBOpenerReadyLogsPingStateChanges(t *testing.T) {
 	const password = "s3cr/et@pw"
 	s := &fakeStore{}
-	creds := &fakeCreds{creds: vaultCreds(t, "ccproxy", password)}
+	creds := &fakeCreds{creds: vault.NewCredentials("ccproxy", password)}
 	open := func(context.Context, string, *slog.Logger) (dbStore, error) { return s, nil }
 	var buf bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
 	o := newDBOpener(openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, log), log)
-	o.Run(t.Context())
+	runToOpen(t, o)
 	defer o.Close()
 
 	s.pingErr = errors.New("ping failed for password " + password)
@@ -289,5 +308,201 @@ func TestReadiness(t *testing.T) {
 				t.Errorf("readiness() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// watchOpener returns an opener whose watch ticks advance a fake clock by
+// watchInterval and call onTick first; Run stops after ticks watch ticks.
+// Retry backoffs return at once.
+func watchOpener(open func() (dbStore, error), ticks int, onTick func(tick int)) (*dbOpener, *bytes.Buffer) {
+	var buf bytes.Buffer
+	o := newDBOpener(func(context.Context) (dbStore, error) { return open() }, slog.New(slog.NewJSONHandler(&buf, nil)))
+	now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	o.now = func() time.Time { return now }
+	tick := 0
+	o.sleep = func(ctx context.Context, d time.Duration) error {
+		if d != o.watchInterval {
+			return nil
+		}
+		if tick++; tick > ticks {
+			return context.Canceled
+		}
+		now = now.Add(d)
+		onTick(tick)
+		return nil
+	}
+	return o, &buf
+}
+
+func TestDBOpenerReopensAfterSustainedPingFailure(t *testing.T) {
+	old, fresh := &fakeStore{}, &fakeStore{}
+	opens := 0
+	o, buf := watchOpener(func() (dbStore, error) {
+		opens++
+		if opens == 1 {
+			return old, nil
+		}
+		return fresh, nil
+	}, 12, func(int) {
+		// the password the first pool was opened with has been rotated
+		old.pingErr = errors.New("password authentication failed")
+	})
+	o.Run(t.Context())
+
+	if opens != 2 {
+		t.Fatalf("opens = %d, want one reopen", opens)
+	}
+	if old.closed.Load() != 1 {
+		t.Errorf("old store closed %d times, want once", old.closed.Load())
+	}
+	if s, err := o.current(); err != nil || s != fresh {
+		t.Errorf("current store = %v, %v; want the reopened one", s, err)
+	}
+	if n := strings.Count(buf.String(), "reopening with fresh credentials"); n != 1 {
+		t.Errorf("reopen logged %d times, want once: %s", n, buf)
+	}
+	o.Close()
+	if fresh.closed.Load() != 1 {
+		t.Errorf("reopened store closed %d times by Close, want once", fresh.closed.Load())
+	}
+}
+
+func TestDBOpenerDoesNotReopenOnBriefPingFailures(t *testing.T) {
+	s := &fakeStore{}
+	opens := 0
+	// fails 5 ticks (50s) in every 6, never for reopenAfter (1m)
+	o, _ := watchOpener(func() (dbStore, error) { opens++; return s, nil }, 30, func(tick int) {
+		s.pingErr = nil
+		if tick%6 != 0 {
+			s.pingErr = errors.New("connection refused")
+		}
+	})
+	o.Run(t.Context())
+	if opens != 1 {
+		t.Errorf("opens = %d, want 1: failures never lasted reopenAfter", opens)
+	}
+	if s.closed.Load() != 0 {
+		t.Error("store closed without a reopen")
+	}
+}
+
+func TestDBOpenerKeepsOldStoreWhileReopenFails(t *testing.T) {
+	old := &fakeStore{pingErr: errors.New("connection refused")}
+	opens := 0
+	o, buf := watchOpener(func() (dbStore, error) {
+		if opens++; opens == 1 {
+			return old, nil
+		}
+		return nil, errors.New("password authentication failed")
+	}, 100, func(int) {})
+	watch := o.sleep
+	retries := 0
+	o.sleep = func(ctx context.Context, d time.Duration) error {
+		if d == o.watchInterval {
+			return watch(ctx, d)
+		}
+		if retries++; retries == 3 {
+			if s, err := o.current(); err != nil || s != old {
+				t.Errorf("current store while reopening = %v, %v; want the old one", s, err)
+			}
+			return context.Canceled
+		}
+		return nil
+	}
+	o.Run(t.Context())
+	if opens != 4 {
+		t.Errorf("opens = %d, want the first and 3 failed reopens", opens)
+	}
+	if old.closed.Load() != 0 {
+		t.Error("old store closed although no new one opened")
+	}
+	if !strings.Contains(buf.String(), "database open failed") {
+		t.Errorf("failed reopen not logged: %s", buf)
+	}
+}
+
+func TestDBOpenerKeyLookupsFollowTheOpenStore(t *testing.T) {
+	s := &fakeStore{}
+	o := newDBOpener(func(context.Context) (dbStore, error) { return s, nil }, discardLog())
+	if _, err := o.LookupKey(t.Context(), nil); !errors.Is(err, errDBNotOpen) {
+		t.Errorf("LookupKey before open = %v, want errDBNotOpen", err)
+	}
+	if _, err := o.GetRole(t.Context(), "agents"); !errors.Is(err, errDBNotOpen) {
+		t.Errorf("GetRole before open = %v, want errDBNotOpen", err)
+	}
+	runToOpen(t, o)
+	if k, err := o.LookupKey(t.Context(), nil); err != nil || k.Role != "agents" {
+		t.Errorf("LookupKey = %+v, %v", k, err)
+	}
+	if r, err := o.GetRole(t.Context(), "agents"); err != nil || r.Name != "agents" {
+		t.Errorf("GetRole = %+v, %v", r, err)
+	}
+	o.Close()
+}
+
+func TestRedactingStoreRedactsLookupErrors(t *testing.T) {
+	const password = "s3cr/et@pw"
+	inner := &fakeStore{lookupErr: errors.New("auth failed for " + password)}
+	s := redactingStore{dbStore: inner, creds: vault.NewCredentials("ccproxy", password)}
+	_, kerr := s.LookupKey(t.Context(), nil)
+	_, rerr := s.GetRole(t.Context(), "agents")
+	for _, err := range []error{kerr, rerr} {
+		if err == nil || strings.Contains(err.Error(), password) || !strings.Contains(err.Error(), "[redacted]") {
+			t.Errorf("err = %v, want it redacted", err)
+		}
+	}
+	inner.lookupErr = store.ErrNotFound
+	if _, err := s.LookupKey(t.Context(), nil); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("LookupKey err = %v, want store.ErrNotFound kept", err)
+	}
+	if _, err := s.GetRole(t.Context(), "agents"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("GetRole err = %v, want store.ErrNotFound kept", err)
+	}
+}
+
+type logValuer string
+
+func (v logValuer) LogValue() slog.Value { return slog.StringValue(string(v)) }
+
+func TestRedactingLogger(t *testing.T) {
+	const password = "s3cr/et@pw"
+	var buf bytes.Buffer
+	log := redactingLogger(slog.New(slog.NewJSONHandler(&buf, nil)), password)
+	log = log.With("dsn", "postgres://u:"+password+"@h").WithGroup("g")
+	log.Warn("failed with "+password,
+		"err", errors.New("conn "+password),
+		"valuer", logValuer(password),
+		"any", []string{password},
+		slog.Group("nested", "pw", password),
+		"n", 3)
+	out := buf.String()
+	if strings.Contains(out, password) {
+		t.Errorf("log holds the password: %s", out)
+	}
+	if n := strings.Count(out, "[redacted]"); n != 6 {
+		t.Errorf("redacted %d values, want 6: %s", n, out)
+	}
+	if !strings.Contains(out, `"n":3`) {
+		t.Errorf("non-string attribute changed: %s", out)
+	}
+	plain := discardLog()
+	if redactingLogger(plain, "") != plain {
+		t.Error("empty password should not wrap the logger")
+	}
+}
+
+func TestOpenDBAttemptRedactsMigrationLogs(t *testing.T) {
+	const password = "s3cr/et@pw"
+	creds := &fakeCreds{creds: vault.NewCredentials("ccproxy", password)}
+	open := func(_ context.Context, _ string, log *slog.Logger) (dbStore, error) {
+		log.Warn("release migration lock, discarding connection", "err", errors.New("conn with "+password))
+		return &fakeStore{}, nil
+	}
+	var buf bytes.Buffer
+	if _, err := openDBAttempt(config.DB{Host: "h", Port: 5432, Name: "n", SSLMode: "require"}, creds, open, slog.New(slog.NewJSONHandler(&buf, nil)))(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); strings.Contains(out, password) || !strings.Contains(out, "[redacted]") {
+		t.Errorf("migration log not redacted: %s", out)
 	}
 }

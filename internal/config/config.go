@@ -4,8 +4,11 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -147,6 +150,9 @@ func (c *Config) loadDB() error {
 	if !c.DB.Enabled() {
 		return nil
 	}
+	if !validHost(c.DB.Host) {
+		return fmt.Errorf("DB_HOST %q: want a host name or IP address, without port or scheme", c.DB.Host)
+	}
 	if c.DB.Name == "" {
 		return errors.New("DB_NAME is required when DB_HOST is set")
 	}
@@ -157,6 +163,28 @@ func (c *Config) loadDB() error {
 		return errors.New("DB_HOST is set but VAULT_DB_CREDENTIALS_PATH is not: database credentials come from Vault")
 	}
 	return nil
+}
+
+// hostLabelRE matches one DNS label; underscores are allowed as some
+// resolvers serve them.
+var hostLabelRE = regexp.MustCompile(`^[a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?$`)
+
+// validHost accepts an IP address or a DNS name, so a port, scheme, path or
+// libpq host list in DB_HOST fails at startup instead of on every connect.
+func validHost(h string) bool {
+	if _, err := netip.ParseAddr(h); err == nil {
+		return true
+	}
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for l := range strings.SplitSeq(h, ".") {
+		if !hostLabelRE.MatchString(l) {
+			return false
+		}
+	}
+	return true
 }
 
 func getenv(key, def string) string {

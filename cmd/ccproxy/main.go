@@ -16,6 +16,7 @@ import (
 
 	"github.com/IUCLabs/ccproxy/internal/config"
 	"github.com/IUCLabs/ccproxy/internal/devconfig"
+	"github.com/IUCLabs/ccproxy/internal/keyauth"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/server"
 	"github.com/IUCLabs/ccproxy/internal/vault"
@@ -60,6 +61,9 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 
+			if cfg.DB.Enabled() && cfg.DevConfigFile != "" {
+				return errors.New("DEV_CONFIG_FILE is for development without a database; unset it when DB_HOST is set")
+			}
 			keys := &devconfig.Static{}
 			if cfg.DevConfigFile != "" {
 				if keys, err = devconfig.Load(cfg.DevConfigFile); err != nil {
@@ -83,13 +87,16 @@ func newServeCmd() *cobra.Command {
 			if vc != nil {
 				vaultReady = vc.Ready
 			}
+			var auth proxy.Authenticator = keys
 			var db *dbOpener
 			if cfg.DB.Enabled() {
 				db = newDBOpener(openDBAttempt(cfg.DB, vc, openStore, log), log)
 				dbReady = db.Ready
+				auth = keyauth.New(db, log, keyauth.Options{})
 			}
-			ready := readiness(cfg.DevConfigFile != "", vaultReady, dbReady)
-			api, err := proxy.New(cfg.UpstreamURL, keys, tokens, log)
+			hasKeySource := cfg.DevConfigFile != "" || db != nil
+			ready := readiness(hasKeySource, vaultReady, dbReady)
+			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log)
 			if err != nil {
 				return err
 			}
@@ -99,8 +106,8 @@ func newServeCmd() *cobra.Command {
 				return fmt.Errorf("listen: %w", err)
 			}
 			log.Info("ccproxy listening", "version", version, "addr", ln.Addr().String())
-			if cfg.DevConfigFile == "" {
-				log.Warn("DEV_CONFIG_FILE not set; every API request will be rejected")
+			if !hasKeySource {
+				log.Warn("neither DB_HOST nor DEV_CONFIG_FILE set; every API request will be rejected")
 			}
 			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready}
 			return runServe(cmd.Context(), vc, db, func(ctx context.Context) error {

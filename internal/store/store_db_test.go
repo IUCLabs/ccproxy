@@ -12,9 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IUCLabs/golib/pg"
 	"github.com/IUCLabs/golib/pg/pgtest"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/IUCLabs/ccproxy/migrations"
 )
 
 // testDSN reaches a throwaway Postgres container; empty under -short.
@@ -40,7 +43,7 @@ func testStore(t *testing.T) *Store {
 	t.Helper()
 	pgtest.SkipIfShort(t)
 	ctx := context.Background()
-	s, err := Open(ctx, testDSN, nil)
+	s, err := Open(ctx, testDSN, Options{})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -93,7 +96,7 @@ func TestOpenIsIdempotent(t *testing.T) {
 	errs := make(chan error, 4)
 	for range 4 {
 		wg.Go(func() {
-			again, err := Open(ctx, testDSN, nil)
+			again, err := Open(ctx, testDSN, Options{})
 			if err == nil {
 				again.Close()
 			}
@@ -831,5 +834,29 @@ func TestRevokeKeysAndDeleteRoleDoNotDeadlock(t *testing.T) {
 	var n int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM keys`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("keys left = %d, %v; want the role's keys deleted", n, err)
+	}
+}
+
+func TestOpenMigrateTimeout(t *testing.T) {
+	pgtest.SkipIfShort(t)
+	ctx := context.Background()
+	holder, err := pgx.Connect(ctx, testDSN)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = holder.Close(ctx) }()
+	// another replica holding the migration lock
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock($1)`, pg.LockKey(migrations.LockName)); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	start := time.Now()
+	s, err := Open(ctx, testDSN, Options{MigrateTimeout: 300 * time.Millisecond})
+	if err == nil {
+		s.Close()
+		t.Fatal("Open succeeded while the migration lock was held")
+	}
+	if d := time.Since(start); d > 30*time.Second {
+		t.Errorf("Open took %v, want it cut off by MigrateTimeout", d)
 	}
 }

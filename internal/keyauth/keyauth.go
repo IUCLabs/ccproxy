@@ -1,0 +1,224 @@
+// Package keyauth checks sk-ccp- virtual keys against the store. Results are
+// cached per replica, so most requests never reach the database.
+package keyauth
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"log/slog"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+
+	"github.com/IUCLabs/ccproxy/internal/proxy"
+	"github.com/IUCLabs/ccproxy/internal/store"
+)
+
+// Prefix starts every virtual key ccproxy issues.
+const Prefix = "sk-ccp-"
+
+// Defaults for Options.
+const (
+	DefaultPositiveTTL   = 30 * time.Second
+	DefaultNegativeTTL   = 5 * time.Second
+	DefaultStaleGrace    = 5 * time.Minute
+	DefaultLookupTimeout = 2 * time.Second
+	DefaultMaxEntries    = 100_000
+)
+
+// ErrNoSubscription reports a valid key whose role names no subscription.
+var ErrNoSubscription = errors.New("key's role has no subscriptions")
+
+// Store is the part of *store.Store the authenticator reads.
+type Store interface {
+	LookupKey(ctx context.Context, hash []byte) (store.Key, error)
+	GetRole(ctx context.Context, name string) (store.Role, error)
+}
+
+// Options tune the cache. Zero fields take the defaults.
+type Options struct {
+	// PositiveTTL is how long an accepted key is trusted without a lookup;
+	// revocation takes effect within it.
+	PositiveTTL time.Duration
+	// NegativeTTL is how long a rejected key is rejected without a lookup.
+	NegativeTTL time.Duration
+	// StaleGrace is how long past PositiveTTL an accepted key keeps working
+	// while the database cannot be reached.
+	StaleGrace time.Duration
+	// LookupTimeout bounds one database lookup.
+	LookupTimeout time.Duration
+	// MaxEntries bounds the cache; past it new results are not cached.
+	MaxEntries int
+	// Now replaces time.Now in tests.
+	Now func() time.Time
+}
+
+type entry struct {
+	valid     bool
+	principal proxy.Principal
+	keyExpiry time.Time
+	fetched   time.Time
+}
+
+// Authenticator implements proxy.Authenticator over a Store. It is safe for
+// concurrent use.
+type Authenticator struct {
+	store Store
+	log   *slog.Logger
+	opts  Options
+
+	flight singleflight.Group
+	// stale is set while cached keys are being served through an outage, so
+	// the outage is logged once rather than per request.
+	stale atomic.Bool
+
+	mu        sync.Mutex
+	cache     map[[sha256.Size]byte]entry
+	lastSweep time.Time
+}
+
+// New returns an Authenticator reading keys from s.
+func New(s Store, log *slog.Logger, opts Options) *Authenticator {
+	if opts.PositiveTTL <= 0 {
+		opts.PositiveTTL = DefaultPositiveTTL
+	}
+	if opts.NegativeTTL <= 0 {
+		opts.NegativeTTL = DefaultNegativeTTL
+	}
+	if opts.StaleGrace <= 0 {
+		opts.StaleGrace = DefaultStaleGrace
+	}
+	if opts.LookupTimeout <= 0 {
+		opts.LookupTimeout = DefaultLookupTimeout
+	}
+	if opts.MaxEntries <= 0 {
+		opts.MaxEntries = DefaultMaxEntries
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	return &Authenticator{store: s, log: log, opts: opts, cache: map[[sha256.Size]byte]entry{}}
+}
+
+// Authenticate implements proxy.Authenticator. A key that is unknown, revoked
+// or expired gets proxy.ErrInvalidKey. When the database cannot answer, a key
+// accepted within PositiveTTL+StaleGrace is still accepted; anything else
+// gets the database error, so the request fails closed.
+func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Principal, error) {
+	if !strings.HasPrefix(key, Prefix) {
+		return proxy.Principal{}, proxy.ErrInvalidKey
+	}
+	hash := sha256.Sum256([]byte(key))
+	now := a.opts.Now()
+	cached, ok := a.get(hash)
+	if ok && (a.fresh(cached, now) || (cached.valid && !now.Before(cached.keyExpiry))) {
+		return cached.result(now)
+	}
+	v, err, _ := a.flight.Do(string(hash[:]), func() (any, error) {
+		// shared by every waiter, so one caller's cancellation must not fail the rest
+		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.opts.LookupTimeout)
+		defer cancel()
+		return a.fetch(lctx, hash)
+	})
+	if err == nil {
+		if a.stale.Swap(false) {
+			a.log.Info("key lookups recovered")
+		}
+		return v.(entry).result(a.opts.Now())
+	}
+	if ok && cached.valid && now.Before(cached.fetched.Add(a.opts.PositiveTTL+a.opts.StaleGrace)) {
+		if !a.stale.Swap(true) {
+			a.log.Warn("key lookup failed; serving cached keys", "err", err, "stale_grace", a.opts.StaleGrace)
+		}
+		return cached.result(now)
+	}
+	return proxy.Principal{}, err
+}
+
+func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entry, error) {
+	k, err := a.store.LookupKey(ctx, hash[:])
+	if errors.Is(err, store.ErrNotFound) {
+		return a.put(hash, entry{fetched: a.opts.Now()}), nil
+	}
+	if err != nil {
+		return entry{}, err
+	}
+	if !k.Active(a.opts.Now()) {
+		return a.put(hash, entry{fetched: a.opts.Now()}), nil
+	}
+	role, err := a.store.GetRole(ctx, k.Role)
+	if errors.Is(err, store.ErrNotFound) {
+		return a.put(hash, entry{fetched: a.opts.Now()}), nil
+	}
+	if err != nil {
+		return entry{}, err
+	}
+	e := entry{valid: true, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
+	// selection across a role's subscriptions comes later; use the first
+	if len(role.Subscriptions) > 0 {
+		e.principal.Subscription = role.Subscriptions[0]
+	}
+	return a.put(hash, e), nil
+}
+
+func (e entry) result(now time.Time) (proxy.Principal, error) {
+	if !e.valid || !now.Before(e.keyExpiry) {
+		return proxy.Principal{}, proxy.ErrInvalidKey
+	}
+	if e.principal.Subscription == "" {
+		return proxy.Principal{}, ErrNoSubscription
+	}
+	return e.principal, nil
+}
+
+func (a *Authenticator) fresh(e entry, now time.Time) bool {
+	ttl := a.opts.NegativeTTL
+	if e.valid {
+		ttl = a.opts.PositiveTTL
+	}
+	return now.Before(e.fetched.Add(ttl))
+}
+
+// useful reports whether e can still answer a request: fresh, or a valid key
+// inside the stale grace.
+func (a *Authenticator) useful(e entry, now time.Time) bool {
+	if e.valid {
+		return now.Before(e.keyExpiry) && now.Before(e.fetched.Add(a.opts.PositiveTTL+a.opts.StaleGrace))
+	}
+	return a.fresh(e, now)
+}
+
+func (a *Authenticator) get(hash [sha256.Size]byte) (entry, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.cache[hash]
+	return e, ok
+}
+
+// put caches e and returns it. A full cache is swept of entries that can no
+// longer answer, at most once per NegativeTTL so a flood of unknown keys does
+// not sweep on every request; if it is still full, e is not cached.
+func (a *Authenticator) put(hash [sha256.Size]byte, e entry) entry {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, ok := a.cache[hash]; !ok && len(a.cache) >= a.opts.MaxEntries {
+		now := a.opts.Now()
+		if !now.Before(a.lastSweep.Add(a.opts.NegativeTTL)) {
+			a.lastSweep = now
+			for h, old := range a.cache {
+				if !a.useful(old, now) {
+					delete(a.cache, h)
+				}
+			}
+		}
+		if len(a.cache) >= a.opts.MaxEntries {
+			return e
+		}
+	}
+	a.cache[hash] = e
+	return e
+}
