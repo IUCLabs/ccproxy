@@ -260,7 +260,17 @@ func (s *Store) PurgeKeys(ctx context.Context, cutoff time.Time) (n int64, ran b
 	if !ran {
 		return 0, false, nil
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM keys WHERE expires_at < $1 OR revoked_at < $1`, cutoff)
+	// Locks in id order, as RevokeKeys does, so the two cannot deadlock.
+	tag, err := tx.Exec(ctx, `
+WITH target AS MATERIALIZED (
+    SELECT id FROM keys
+    WHERE expires_at < $1 OR revoked_at < $1
+    ORDER BY id
+    FOR UPDATE
+)
+DELETE FROM keys k
+USING target
+WHERE k.id = target.id`, cutoff)
 	if err != nil {
 		return 0, true, mapErr(err)
 	}

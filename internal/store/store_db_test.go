@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/IUCLabs/golib/pg/pgtest"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // testDSN reaches a throwaway Postgres container; empty under -short.
@@ -502,5 +504,230 @@ func TestCreateKeyCapSkipsKeyRevokedWhileWaiting(t *testing.T) {
 	got, err := s.GetKey(ctx, second.ID)
 	if err != nil || got.RevokedReason != "admin" {
 		t.Fatalf("second key = %+v, %v; want the admin revocation kept", got, err)
+	}
+}
+
+// seedKeys inserts n active keys for subject under role "agents" in one
+// statement; salt keeps hashes unique across calls.
+func seedKeys(t *testing.T, s *Store, salt, subject string, n int) {
+	t.Helper()
+	_, err := s.pool.Exec(context.Background(), `
+INSERT INTO keys (hash, role, subject, expires_at)
+SELECT sha256(convert_to($1 || g::text, 'UTF8')), 'agents', $2, now() + interval '1 hour'
+FROM generate_series(1, $3) AS g`, salt, subject, n)
+	if err != nil {
+		t.Fatalf("seed keys: %v", err)
+	}
+}
+
+// sortedKeyIDs returns every key id in the order Postgres sorts uuids.
+func sortedKeyIDs(t *testing.T, s *Store) []string {
+	t.Helper()
+	rows, err := s.pool.Query(context.Background(), `SELECT id::text FROM keys ORDER BY id`)
+	if err != nil {
+		t.Fatalf("list ids: %v", err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("list ids: %v", err)
+	}
+	return ids
+}
+
+// lockKeys begins a transaction holding FOR UPDATE locks on ids and returns it
+// with its backend pid. It is rolled back at cleanup.
+func lockKeys(t *testing.T, s *Store, nowait bool, ids ...string) (pgx.Tx, int32, error) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	var pid int32
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatalf("backend pid: %v", err)
+	}
+	q := `SELECT id FROM keys WHERE id = ANY ($1::text[]::uuid[]) ORDER BY id FOR UPDATE`
+	if nowait {
+		q += ` NOWAIT`
+	}
+	_, err = tx.Exec(ctx, q, ids)
+	return tx, pid, err
+}
+
+// waitBlockedBy waits until some backend is waiting on a lock held by pid.
+func waitBlockedBy(t *testing.T, s *Store, pid int32) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		var blocked bool
+		err := s.pool.QueryRow(ctx, `
+SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid)))`, pid).Scan(&blocked)
+		if err != nil {
+			t.Fatalf("waiting for a backend blocked by %d: %v", pid, err)
+		}
+		if blocked {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("no backend blocked by %d: %v", pid, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func pgCode(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
+func TestRevokeKeysLocksInIDOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// held picks the key another transaction holds; probe the keys then
+		// locked NOWAIT while RevokeKeys waits.
+		held, probe func(ids []string) []string
+		probeLocked bool
+	}{
+		{
+			name:  "lowest held, higher ids untouched",
+			held:  func(ids []string) []string { return ids[:1] },
+			probe: func(ids []string) []string { return ids[1:] },
+		},
+		{
+			name:        "highest held, lower ids already locked",
+			held:        func(ids []string) []string { return ids[len(ids)-1:] },
+			probe:       func(ids []string) []string { return ids[:1] },
+			probeLocked: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			ctx := context.Background()
+			seedRole(t, s, 0)
+			seedKeys(t, s, "order", "agents/default", 5)
+			ids := sortedKeyIDs(t, s)
+
+			holder, pid, err := lockKeys(t, s, false, tc.held(ids)...)
+			if err != nil {
+				t.Fatalf("hold: %v", err)
+			}
+
+			type result struct {
+				n   int64
+				err error
+			}
+			done := make(chan result, 1)
+			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			go func() {
+				n, err := s.RevokeKeys(rctx, KeyFilter{Subject: "agents/default"}, "bulk")
+				done <- result{n, err}
+			}()
+			waitBlockedBy(t, s, pid)
+
+			probe, _, err := lockKeys(t, s, true, tc.probe(ids)...)
+			switch {
+			case tc.probeLocked && pgCode(err) != "55P03":
+				t.Fatalf("NOWAIT on a lower id = %v; want lock_not_available, RevokeKeys holding it", err)
+			case !tc.probeLocked && err != nil:
+				t.Fatalf("NOWAIT on higher ids = %v; want them free while RevokeKeys waits on the lowest", err)
+			}
+			if err := probe.Rollback(ctx); err != nil {
+				t.Fatalf("rollback probe: %v", err)
+			}
+			if err := holder.Rollback(ctx); err != nil {
+				t.Fatalf("rollback holder: %v", err)
+			}
+			if r := <-done; r.err != nil || r.n != int64(len(ids)) {
+				t.Fatalf("RevokeKeys = %d, %v; want %d", r.n, r.err, len(ids))
+			}
+		})
+	}
+}
+
+// raceNoDeadlock runs revoke and other together rounds times, failing on any
+// error, a deadlock above all.
+func raceNoDeadlock(t *testing.T, rounds int, setup func(round int), revoke, other func(ctx context.Context) error) {
+	t.Helper()
+	for round := range rounds {
+		setup(round)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		var wg sync.WaitGroup
+		for _, f := range []func(context.Context) error{revoke, other} {
+			wg.Go(func() {
+				<-start
+				errs <- f(ctx)
+			})
+		}
+		close(start)
+		wg.Wait()
+		cancel()
+		close(errs)
+		for err := range errs {
+			if pgCode(err) == "40P01" {
+				t.Fatalf("round %d: deadlock: %v", round, err)
+			}
+			if err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+	}
+}
+
+func TestRevokeKeysAndPurgeKeysDoNotDeadlock(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	seedRole(t, s, 0)
+	raceNoDeadlock(t, 25,
+		func(round int) {
+			seedKeys(t, s, "purge-"+strconv.Itoa(round)+"-", "agents/default", 200)
+		},
+		func(ctx context.Context) error {
+			_, err := s.RevokeKeys(ctx, KeyFilter{Role: "agents"}, "bulk")
+			return err
+		},
+		func(ctx context.Context) error {
+			_, ran, err := s.PurgeKeys(ctx, time.Now().Add(2*time.Hour))
+			if err == nil && !ran {
+				err = errors.New("purge did not run")
+			}
+			return err
+		},
+	)
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM keys`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("keys left = %d, %v; want every key purged", n, err)
+	}
+}
+
+func TestRevokeKeysAndDeleteRoleDoNotDeadlock(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	raceNoDeadlock(t, 25,
+		func(round int) {
+			seedRole(t, s, 0)
+			seedKeys(t, s, "role-"+strconv.Itoa(round)+"-", "agents/default", 200)
+		},
+		func(ctx context.Context) error {
+			_, err := s.RevokeKeys(ctx, KeyFilter{Subject: "agents/default"}, "bulk")
+			return err
+		},
+		func(ctx context.Context) error { return s.DeleteRole(ctx, "agents") },
+	)
+	if _, err := s.GetRole(ctx, "agents"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("role after delete = %v, want ErrNotFound", err)
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM keys`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("keys left = %d, %v; want the role's keys deleted", n, err)
 	}
 }
