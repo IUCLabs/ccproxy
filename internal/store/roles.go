@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -21,6 +22,16 @@ type Role struct {
 	BoundEntities        []string
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
+}
+
+// LogValue logs the subscription count, not the names, which can be emails.
+func (r Role) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("name", r.Name),
+		slog.Int("subscriptions", len(r.Subscriptions)),
+		slog.Duration("ttl", r.TTL),
+		slog.Duration("max_ttl", r.MaxTTL),
+	)
 }
 
 // ValidateRoleName checks a role name, which is used as a metric label.

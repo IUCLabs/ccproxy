@@ -113,14 +113,22 @@ RETURNING `+keyColumns,
 		return Key{}, mapErr(err)
 	}
 	if n.MaxActive > 0 {
+		// Locks the subject's active keys in id order, then revokes all but the
+		// newest MaxActive among those still active once locked.
 		_, err := tx.Exec(ctx, `
-UPDATE keys SET revoked_at = now(), revoked_reason = $4
-WHERE id IN (
-    SELECT id FROM keys
+WITH locked AS MATERIALIZED (
+    SELECT id, issued_at FROM keys
     WHERE role = $1 AND subject = $2 AND revoked_at IS NULL AND expires_at > now()
+    ORDER BY id
+    FOR UPDATE
+), target AS (
+    SELECT id FROM locked
     ORDER BY (id = $3::text::uuid) DESC, issued_at DESC, id DESC
     OFFSET $5
-)`, n.Role, n.Subject, k.ID, RevokedMaxKeysPerClient, n.MaxActive)
+)
+UPDATE keys k SET revoked_at = now(), revoked_reason = $4
+FROM target
+WHERE k.id = target.id`, n.Role, n.Subject, k.ID, RevokedMaxKeysPerClient, n.MaxActive)
 		if err != nil {
 			return Key{}, mapErr(err)
 		}
@@ -191,10 +199,17 @@ func (s *Store) RevokeKeys(ctx context.Context, f KeyFilter, reason string) (int
 		return 0, invalidf("bulk revoke needs a role or a subject")
 	}
 	tag, err := s.pool.Exec(ctx, `
-UPDATE keys SET revoked_at = now(), revoked_reason = $3
-WHERE revoked_at IS NULL
-  AND ($1::text = '' OR role = $1)
-  AND ($2::text = '' OR subject = $2)`, f.Role, f.Subject, reason)
+WITH target AS MATERIALIZED (
+    SELECT id FROM keys
+    WHERE revoked_at IS NULL
+      AND ($1::text = '' OR role = $1)
+      AND ($2::text = '' OR subject = $2)
+    ORDER BY id
+    FOR UPDATE
+)
+UPDATE keys k SET revoked_at = now(), revoked_reason = $3
+FROM target
+WHERE k.id = target.id`, f.Role, f.Subject, reason)
 	if err != nil {
 		return 0, mapErr(err)
 	}
@@ -202,7 +217,8 @@ WHERE revoked_at IS NULL
 }
 
 // TouchKeys records last-use times by key id in one statement. A time older
-// than the stored one is ignored, and unknown ids are skipped.
+// than the stored one is ignored, and unknown ids are skipped. It is best
+// effort: rows another transaction holds locked are skipped, not waited on.
 func (s *Store) TouchKeys(ctx context.Context, used map[string]time.Time) error {
 	ids := make([]string, 0, len(used))
 	times := make([]time.Time, 0, len(used))
@@ -216,9 +232,16 @@ func (s *Store) TouchKeys(ctx context.Context, used map[string]time.Time) error 
 		return nil
 	}
 	_, err := s.pool.Exec(ctx, `
-UPDATE keys k SET last_used_at = v.t
-FROM unnest($1::text[], $2::timestamptz[]) AS v (id, t)
-WHERE k.id = v.id::uuid AND (k.last_used_at IS NULL OR k.last_used_at < v.t)`, ids, times)
+WITH target AS MATERIALIZED (
+    SELECT k.id, v.t FROM keys k
+    JOIN unnest($1::text[], $2::timestamptz[]) AS v (id, t) ON k.id = v.id::uuid
+    WHERE k.last_used_at IS NULL OR k.last_used_at < v.t
+    ORDER BY k.id
+    FOR UPDATE OF k SKIP LOCKED
+)
+UPDATE keys k SET last_used_at = target.t
+FROM target
+WHERE k.id = target.id AND (k.last_used_at IS NULL OR k.last_used_at < target.t)`, ids, times)
 	return mapErr(err)
 }
 

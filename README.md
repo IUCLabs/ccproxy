@@ -72,6 +72,8 @@ make pre-commit   # every pre-commit hook
 make docker       # load the image into the local Docker daemon
 ```
 
+Database tests start a Postgres container and need Docker; `go test -short ./...` skips them.
+
 ## Releases
 
 Maintainers run `make patch`, `make minor` or `make major` on an up-to-date

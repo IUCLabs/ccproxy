@@ -39,6 +39,11 @@ func TestSubscriptionValidate(t *testing.T) {
 		{"slash in name", Subscription{Name: "a/b", Alias: "max-a"}, false},
 		{"padded name", Subscription{Name: " " + testName, Alias: "max-a"}, false},
 		{"control char", Subscription{Name: "a\nb", Alias: "max-a"}, false},
+		{"dot", Subscription{Name: ".", Alias: "max-a"}, false},
+		{"dot dot", Subscription{Name: "..", Alias: "max-a"}, false},
+		{"dots inside", Subscription{Name: "a..b", Alias: "max-a"}, true},
+		{"invalid utf-8", Subscription{Name: "a\xffb", Alias: "max-a"}, false},
+		{"invalid utf-8 padded", Subscription{Name: " \xff", Alias: "max-a"}, false},
 		{"long name", Subscription{Name: strings.Repeat("a", maxNameLen+1), Alias: "max-a"}, false},
 		{"email alias", Subscription{Name: testName, Alias: testName}, false},
 		{"upper alias", Subscription{Name: testName, Alias: "Max"}, false},
@@ -59,7 +64,7 @@ func TestSubscriptionValidate(t *testing.T) {
 }
 
 func TestSubscriptionNameNeverInErrors(t *testing.T) {
-	for _, name := range []string{" " + testName, testName + "/x", testName + "\t", strings.Repeat(testName, 20)} {
+	for _, name := range []string{" " + testName, testName + "/x", testName + "\t", strings.Repeat(testName, 20), testName + "\xff"} {
 		err := ValidateSubscriptionName(name)
 		if err == nil {
 			t.Fatalf("expected an error")
@@ -85,6 +90,23 @@ func TestSubscriptionLogValueOmitsName(t *testing.T) {
 	}
 	if !strings.Contains(out, `"alias":"max-a"`) {
 		t.Fatalf("log line lacks the alias: %s", out)
+	}
+}
+
+func TestRoleLogValueOmitsSubscriptionNames(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	r := validRole()
+	r.Subscriptions = []string{testName, "other@example.org"}
+	log.Info("loaded", "role", r)
+	out := buf.String()
+	if strings.Contains(out, "example.com") || strings.Contains(out, "example.org") {
+		t.Fatalf("log line leaks a subscription name: %s", out)
+	}
+	for _, want := range []string{`"name":"agents"`, `"subscriptions":2`, `"ttl":`, `"max_ttl":`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("log line lacks %s: %s", want, out)
+		}
 	}
 }
 
@@ -220,6 +242,8 @@ func TestMapErr(t *testing.T) {
 		{&pgconn.PgError{Code: "23503", ConstraintName: "keys_role_fkey"}, ErrNotFound},
 		{&pgconn.PgError{Code: "23514"}, ErrInvalid},
 		{&pgconn.PgError{Code: "22P02"}, ErrInvalid},
+		{&pgconn.PgError{Code: "22021"}, ErrInvalid},
+		{&pgconn.PgError{Code: "22P05"}, ErrInvalid},
 		{&pgconn.PgError{Code: "40001"}, nil},
 		{other, other},
 	}
@@ -249,6 +273,18 @@ func TestMapErrDropsDetail(t *testing.T) {
 	})
 	if strings.Contains(err.Error(), "example.com") {
 		t.Fatalf("mapped error %q leaks a row value", err)
+	}
+}
+
+func TestMapErrEncodingDropsMessage(t *testing.T) {
+	for _, code := range []string{"22021", "22P05"} {
+		err := mapErr(&pgconn.PgError{
+			Code:    code,
+			Message: "invalid byte sequence for encoding \"UTF8\": " + testName,
+		})
+		if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "example.com") {
+			t.Fatalf("mapErr(%s) = %v; want ErrInvalid without the driver message", code, err)
+		}
 	}
 }
 

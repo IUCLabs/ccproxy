@@ -79,6 +79,8 @@ func mapErr(err error) error {
 			return fmt.Errorf("%w: %s", ErrNotFound, pgErr.ConstraintName)
 		case "23514", "22P02", "22001":
 			return fmt.Errorf("%w: %s", ErrInvalid, pgErr.ConstraintName)
+		case "22021", "22P05":
+			return fmt.Errorf("%w: invalid character encoding", ErrInvalid)
 		}
 	}
 	return err

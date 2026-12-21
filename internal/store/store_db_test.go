@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"strconv"
 	"sync"
@@ -14,7 +15,7 @@ import (
 	"github.com/IUCLabs/golib/pg/pgtest"
 )
 
-// testDSN reaches a throwaway Postgres container; empty when none could start.
+// testDSN reaches a throwaway Postgres container; empty under -short.
 var testDSN string
 
 func TestMain(m *testing.M) {
@@ -24,8 +25,8 @@ func TestMain(m *testing.M) {
 	}
 	dsn, terminate, err := pgtest.StartPostgres(context.Background())
 	if err != nil {
-		// No container runtime: tests skip via testStore.
-		os.Exit(m.Run())
+		fmt.Fprintf(os.Stderr, "%v\nrun go test -short to skip database tests\n", err)
+		os.Exit(1)
 	}
 	testDSN = dsn
 	code := m.Run()
@@ -35,9 +36,7 @@ func TestMain(m *testing.M) {
 
 func testStore(t *testing.T) *Store {
 	t.Helper()
-	if testDSN == "" {
-		t.Skip("no Postgres container; skipping database test")
-	}
+	pgtest.SkipIfShort(t)
 	ctx := context.Background()
 	s, err := Open(ctx, testDSN, nil)
 	if err != nil {
@@ -374,5 +373,134 @@ func TestPurgeKeys(t *testing.T) {
 	}
 	if _, err := s.GetKey(ctx, live.ID); err != nil {
 		t.Fatalf("live key: %v", err)
+	}
+}
+
+func TestTouchKeysSkipsLockedRows(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	seedRole(t, s, 0)
+	held := issue(t, s, "sk-ccp-held", "agents/default", 0)
+	free := issue(t, s, "sk-ccp-free", "agents/default", 0)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT id FROM keys WHERE id = $1::text::uuid FOR UPDATE`, held.ID); err != nil {
+		t.Fatalf("lock row: %v", err)
+	}
+
+	used := time.Now().Truncate(time.Microsecond)
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.TouchKeys(tctx, map[string]time.Time{held.ID: used, free.ID: used}); err != nil {
+		t.Fatalf("touch with a locked row = %v; want it skipped, not waited on", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+
+	got, err := s.GetKey(ctx, free.ID)
+	if err != nil || got.LastUsedAt == nil || !got.LastUsedAt.Equal(used) {
+		t.Fatalf("free key last_used_at = %v, %v; want %v", got.LastUsedAt, err, used)
+	}
+	got, err = s.GetKey(ctx, held.ID)
+	if err != nil || got.LastUsedAt != nil {
+		t.Fatalf("locked key last_used_at = %v, %v; want unset", got.LastUsedAt, err)
+	}
+}
+
+func TestRevokeKeysWaitsForLockedRow(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	seedRole(t, s, 0)
+	held := issue(t, s, "sk-ccp-held", "agents/default", 0)
+	issue(t, s, "sk-ccp-free", "agents/default", 0)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE keys SET revoked_at = now(), revoked_reason = 'admin' WHERE id = $1::text::uuid`, held.ID); err != nil {
+		t.Fatalf("revoke in tx: %v", err)
+	}
+
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := s.RevokeKeys(ctx, KeyFilter{Subject: "agents/default"}, "bulk")
+		done <- result{n, err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("RevokeKeys returned %d, %v while a row was locked; want it to wait", r.n, r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	r := <-done
+	if r.err != nil || r.n != 1 {
+		t.Fatalf("RevokeKeys = %d, %v; want 1, the other key already revoked", r.n, r.err)
+	}
+	got, err := s.GetKey(ctx, held.ID)
+	if err != nil || got.RevokedReason != "admin" {
+		t.Fatalf("held key = %+v, %v; want the first revocation kept", got, err)
+	}
+}
+
+func TestCreateKeyCapSkipsKeyRevokedWhileWaiting(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	seedRole(t, s, 2)
+	first := issue(t, s, "sk-ccp-1", "agents/default", 2)
+	second := issue(t, s, "sk-ccp-2", "agents/default", 2)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE keys SET revoked_at = now(), revoked_reason = 'admin' WHERE id = $1::text::uuid`, second.ID); err != nil {
+		t.Fatalf("revoke in tx: %v", err)
+	}
+
+	type result struct {
+		k   Key
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		k, err := s.CreateKey(ctx, NewKey{
+			Hash:      hashOf("sk-ccp-3"),
+			Role:      "agents",
+			Subject:   "agents/default",
+			ExpiresAt: time.Now().Add(time.Hour),
+			MaxActive: 2,
+		})
+		done <- result{k, err}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("create: %v", r.err)
+	}
+
+	active, err := s.ListKeys(ctx, KeyFilter{Subject: "agents/default", Active: true})
+	if err != nil || len(active) != 2 || active[0].ID != r.k.ID || active[1].ID != first.ID {
+		t.Fatalf("active = %+v, %v; want the new key and the first", active, err)
+	}
+	got, err := s.GetKey(ctx, second.ID)
+	if err != nil || got.RevokedReason != "admin" {
+		t.Fatalf("second key = %+v, %v; want the admin revocation kept", got, err)
 	}
 }

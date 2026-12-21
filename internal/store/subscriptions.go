@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // maxNameLen bounds subscription names, which are used as Vault KV path
@@ -31,6 +32,9 @@ func (s Subscription) LogValue() slog.Value {
 
 // ValidateSubscriptionName checks a name without echoing it in the error.
 func ValidateSubscriptionName(name string) error {
+	if !utf8.ValidString(name) {
+		return invalidf("subscription name is not valid UTF-8")
+	}
 	if name == "" {
 		return invalidf("subscription name is empty")
 	}
@@ -39,6 +43,9 @@ func ValidateSubscriptionName(name string) error {
 	}
 	if strings.TrimSpace(name) != name {
 		return invalidf("subscription name has leading or trailing space")
+	}
+	if name == "." || name == ".." {
+		return invalidf("subscription name must not be '.' or '..'")
 	}
 	if strings.Contains(name, "/") {
 		return invalidf("subscription name contains '/'")
