@@ -77,6 +77,8 @@ type Client struct {
 	loginErrAt time.Time
 	// deniedReloginAt is when a 403 last triggered a re-login.
 	deniedReloginAt time.Time
+	// deniedReloginErr is the unavailable error that re-login ended with, else nil.
+	deniedReloginErr error
 }
 
 // entry is a cached secret, or a denial when err is set.
@@ -397,7 +399,8 @@ func (c *Client) tokenValid() bool {
 // relogin logs in once for all concurrent callers, unless another caller
 // already replaced the token stale; an empty stale always logs in. A login
 // rejected within deniedTTL is not retried unless forced. A 403 on a still
-// valid stale token logs in at most once per minReloginAge.
+// valid stale token logs in at most once per minReloginAge; within that window
+// it fails as the last such login did if Vault was unavailable, else ErrDenied.
 func (c *Client) relogin(ctx context.Context, stale string, kind loginKind) (string, error) {
 	if kind != loginForced {
 		c.mu.Lock()
@@ -407,17 +410,27 @@ func (c *Client) relogin(ctx context.Context, stale string, kind loginKind) (str
 			return "", lerr
 		}
 	}
-	ch := c.logins.DoChan("\x00login", func() (any, error) {
+	// a rate-limited 403 flight must not answer a needed or forced login that joins it
+	key := "\x00login"
+	if kind == loginDenied {
+		key = "\x00login-denied"
+	}
+	ch := c.logins.DoChan(key, func() (any, error) {
 		c.mu.Lock()
 		tok := c.token
 		if stale != "" && tok != "" && tok != stale {
 			c.mu.Unlock()
 			return tok, nil
 		}
-		if kind == loginDenied && c.tokenValid() {
+		limited := kind == loginDenied && c.tokenValid()
+		if limited {
 			now := c.now()
 			if !c.deniedReloginAt.IsZero() && now.Sub(c.deniedReloginAt) < minReloginAge {
+				err := c.deniedReloginErr
 				c.mu.Unlock()
+				if err != nil {
+					return "", err
+				}
 				return "", ErrDenied
 			}
 			c.deniedReloginAt = now
@@ -425,7 +438,16 @@ func (c *Client) relogin(ctx context.Context, stale string, kind loginKind) (str
 		c.mu.Unlock()
 		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cfg.RequestTimeout)
 		defer cancel()
-		return c.doLogin(lctx)
+		tok, err := c.doLogin(lctx)
+		if limited && err != nil {
+			c.mu.Lock()
+			c.deniedReloginErr = nil
+			if errors.Is(err, ErrUnavailable) {
+				c.deniedReloginErr = err
+			}
+			c.mu.Unlock()
+		}
+		return tok, err
 	})
 	select {
 	case <-ctx.Done():
@@ -470,6 +492,7 @@ func (c *Client) doLogin(ctx context.Context) (string, error) {
 	defer c.mu.Unlock()
 	c.token = secret.Auth.ClientToken
 	c.loginErr = nil
+	c.deniedReloginErr = nil
 	c.api.SetToken(c.token)
 	c.ready = true
 	if lease <= 0 {

@@ -45,12 +45,21 @@ type fakeVault struct {
 	// loginStatus is the status of a failed login; 0 means 500
 	loginStatus int
 	badRoutes   int
+	// wantBadRoutes is set by tests that log in on a wrong mount on purpose
+	wantBadRoutes bool
 }
 
 func newFakeVault(t *testing.T) (*fakeVault, *httptest.Server) {
 	f := &fakeVault{t: t, lease: 600, tokens: map[string]bool{}, secrets: map[string]map[string]any{}, deleted: map[string]bool{}}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.badRoutes > 0 && !f.wantBadRoutes {
+			t.Errorf("%d logins reached an unknown route", f.badRoutes)
+		}
+	})
 	return f, srv
 }
 
@@ -962,7 +971,13 @@ func TestConcurrentRevocationOnTwoPathsSharesOneLogin(t *testing.T) {
 		if armed.Load() && r.Method == http.MethodGet && r.Header.Get("X-Vault-Token") == "hvs.token-1" {
 			// both 403s are answered together, then the second lands while the first re-login runs
 			both.Done()
-			both.Wait()
+			waited := make(chan struct{})
+			go func() { both.Wait(); close(waited) }()
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Errorf("only one 403 arrived within 5s")
+			}
 			if strings.HasSuffix(r.URL.Path, "/b@example.com") {
 				time.Sleep(100 * time.Millisecond)
 			}
@@ -1084,6 +1099,7 @@ func TestFirstHangServesStaleWithinBound(t *testing.T) {
 func TestLoginRejectedIsNotDenied(t *testing.T) {
 	f, c, clk := setup(t)
 	c.cfg.K8sMount = "kubernetes/wrong"
+	f.set(func(f *fakeVault) { f.wantBadRoutes = true })
 	badRoutes := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.badRoutes }
 	for _, name := range []string{testName, "other@example.com", "third@example.com"} {
 		_, err := c.Token(t.Context(), name)
@@ -1119,4 +1135,137 @@ func waitFor(t *testing.T, cond func() bool) {
 func waitIdle(t *testing.T, c *Client) {
 	t.Helper()
 	waitFor(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.reads) == 0 })
+}
+
+func TestFailedReloginKeepsSecondPathStale(t *testing.T) {
+	f, c, clk := setup(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	names := []string{"a@example.com", "b@example.com"}
+	for _, n := range names {
+		f.put(n, map[string]any{"oauth_token": setupTok})
+		if _, err := c.Token(t.Context(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.advance(6 * time.Minute)
+	f.set(func(f *fakeVault) {
+		f.tokens = map[string]bool{}
+		f.loginFail, f.loginStatus = 1, http.StatusServiceUnavailable
+	})
+	for _, n := range names {
+		if got, err := c.Token(t.Context(), n); err != nil || got != setupTok {
+			t.Fatalf("Token(%s) = %q, %v; want the cached token while re-login is unavailable", n, got, err)
+		}
+		clk.advance(time.Second)
+	}
+	if logins, _ := f.counts(); logins != 2 {
+		t.Errorf("logins = %d, want 2: the first, then one failed re-login", logins)
+	}
+	c.mu.Lock()
+	e := c.cache[c.subscriptionPath(names[1])]
+	c.mu.Unlock()
+	if e.err != nil {
+		t.Fatalf("second path cached %v, want its stale copy kept", e.err)
+	}
+
+	f.put(names[1], map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	clk.advance(unavailableBackoff)
+	if _, err := c.Token(t.Context(), names[1]); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, c)
+	if got, err := c.Token(t.Context(), names[1]); err != nil || got != "sk-ant-oat01-rotated" {
+		t.Fatalf("Token() after Vault recovered = %q, %v; want the fresh token", got, err)
+	}
+	if logins, _ := f.counts(); logins != 3 {
+		t.Errorf("logins = %d, want 3 after recovery", logins)
+	}
+}
+
+func TestForcedLoginIsNotRateLimitedByDeniedRelogin(t *testing.T) {
+	f, c, clk := setup(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(6 * time.Minute)
+	f.set(func(f *fakeVault) { f.tokens = map[string]bool{} })
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	tok := c.token
+	c.mu.Unlock()
+
+	// park the next 403 re-login inside its flight, past the rate-limit check's clock read
+	var gate sync.Once
+	entered, release := make(chan struct{}), make(chan struct{})
+	c.now = func() time.Time {
+		gate.Do(func() {
+			close(entered)
+			<-release
+		})
+		return clk.now()
+	}
+	denied := make(chan error, 1)
+	go func() { _, err := c.relogin(t.Context(), tok, loginDenied); denied <- err }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("denied re-login never read the clock")
+	}
+	forced := make(chan error, 1)
+	go func() { _, err := c.relogin(t.Context(), "", loginForced); forced <- err }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	for name, ch := range map[string]chan error{"denied": denied, "forced": forced} {
+		select {
+		case err := <-ch:
+			if name == "denied" && !errors.Is(err, ErrDenied) {
+				t.Errorf("403 re-login within minReloginAge = %v, want ErrDenied", err)
+			}
+			if name == "forced" && err != nil {
+				t.Errorf("forced login = %v, want a fresh login", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s re-login did not return within 5s", name)
+		}
+	}
+	if logins, _ := f.counts(); logins != 3 {
+		t.Errorf("logins = %d, want 3: first, 403 re-login, forced", logins)
+	}
+}
+
+func TestSequential403sOnDifferentPaths(t *testing.T) {
+	f, c, clk := setup(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	for _, n := range []string{"a@example.com", "b@example.com", "c@example.com"} {
+		f.put(n, map[string]any{"oauth_token": setupTok})
+	}
+	if _, err := c.Token(t.Context(), "seed@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	revoke := func() { f.set(func(f *fakeVault) { f.tokens = map[string]bool{} }) }
+
+	revoke()
+	if _, err := c.Token(t.Context(), "a@example.com"); err != nil {
+		t.Fatalf("first 403: %v, want a re-login", err)
+	}
+	revoke()
+	clk.advance(minReloginAge - time.Second)
+	if _, err := c.Token(t.Context(), "b@example.com"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("second 403 within minReloginAge: %v, want ErrDenied", err)
+	}
+	if logins, _ := f.counts(); logins != 2 {
+		t.Errorf("logins within minReloginAge = %d, want 2", logins)
+	}
+	clk.advance(2 * time.Second)
+	if _, err := c.Token(t.Context(), "c@example.com"); err != nil {
+		t.Fatalf("403 past minReloginAge: %v, want a re-login", err)
+	}
+	if logins, _ := f.counts(); logins != 3 {
+		t.Errorf("logins past minReloginAge = %d, want 3", logins)
+	}
 }
