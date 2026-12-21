@@ -2,6 +2,8 @@ package vault
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -35,7 +37,7 @@ func setupDB(t *testing.T) (*fakeVault, *Client, *clock) {
 
 func assertNoPassword(t *testing.T, s string) {
 	t.Helper()
-	if strings.Contains(s, dbPassword) {
+	if strings.Contains(s, dbPassword) || strings.Contains(strings.ToLower(s), hex.EncodeToString([]byte(dbPassword))) {
 		t.Errorf("%q contains the password", s)
 	}
 }
@@ -46,7 +48,7 @@ func TestDBCredentialsReadsUsernameAndPassword(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != (Credentials{Username: dbUser, Password: dbPassword}) {
+	if got.Username != dbUser || got.Password() != dbPassword {
 		t.Errorf("DBCredentials() = %v, want username %q and the password", got, dbUser)
 	}
 	if f.requestURI[0] != dbURL {
@@ -138,7 +140,7 @@ func TestDBCredentialsStaleServedWhenUnavailable(t *testing.T) {
 	f.set(func(f *fakeVault) { f.kvStatus = http.StatusServiceUnavailable })
 	for range 3 {
 		got, err := c.DBCredentials(t.Context())
-		if err != nil || got.Password != dbPassword {
+		if err != nil || got.Password() != dbPassword {
 			t.Fatalf("DBCredentials() = %v, %v; want the cached credentials", got, err)
 		}
 	}
@@ -172,17 +174,36 @@ func TestDBCredentialsDenialIsCached(t *testing.T) {
 }
 
 func TestCredentialsNeverRevealPassword(t *testing.T) {
-	creds := Credentials{Username: dbUser, Password: dbPassword}
+	_, c, _ := setupDB(t)
+	creds, err := c.DBCredentials(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	type exported struct{ Creds Credentials }
+	type unexported struct{ creds Credentials }
 	var buf bytes.Buffer
-	slog.New(slog.NewJSONHandler(&buf, nil)).Info("db", "creds", creds)
-	slog.New(slog.NewTextHandler(&buf, nil)).Info("db", "creds", creds)
-	slog.New(slog.NewTextHandler(&buf, nil)).Info("db", slog.Group("g", "creds", creds))
+	for _, h := range []slog.Handler{slog.NewJSONHandler(&buf, nil), slog.NewTextHandler(&buf, nil)} {
+		l := slog.New(h)
+		l.Info("db", "creds", creds)
+		l.Info("db", slog.Group("g", "creds", creds))
+		l.Info("db", "nested", exported{creds}, "hidden", unexported{creds}, "ptr", &exported{creds})
+	}
 	out := buf.String()
 	assertNoPassword(t, out)
 	if !strings.Contains(out, `"username":"`+dbUser+`"`) || !strings.Contains(out, "creds.password_set=true") {
 		t.Errorf("log output lacks the username or password_set: %s", out)
 	}
-	for _, s := range []string{fmt.Sprint(creds), fmt.Sprintf("%v %+v %#v %s", creds, creds, creds, creds)} {
-		assertNoPassword(t, s)
+	for _, v := range []any{creds, &creds, exported{creds}, unexported{creds}, &unexported{creds}} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x", "%X", "%T"} {
+			assertNoPassword(t, fmt.Sprintf(verb, v))
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoPassword(t, string(b))
+	}
+	if got := creds.Password(); got != dbPassword {
+		t.Errorf("Password() = %q, want the password", got)
 	}
 }

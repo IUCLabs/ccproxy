@@ -1,6 +1,6 @@
 // Package vault reads subscription setup-tokens and database credentials from
-// Vault (or OpenBao) with Kubernetes auth. Subscription names may be email addresses, so they never appear in errors or
-// logs.
+// Vault (or OpenBao) with Kubernetes auth. Subscription names may be email
+// addresses, so they never appear in errors or logs.
 package vault
 
 import (
@@ -242,15 +242,24 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 	return v[0], nil
 }
 
-// Credentials are a database username and password.
+// Credentials are a database username and password. The password sits behind
+// an unexported pointer, so reflection (fmt, encoding/json, slog) never prints it.
 type Credentials struct {
 	Username string
-	Password string
+	password *string
+}
+
+// Password returns the password.
+func (c Credentials) Password() string {
+	if c.password == nil {
+		return ""
+	}
+	return *c.password
 }
 
 // LogValue logs the username and whether a password is set, never the password.
 func (c Credentials) LogValue() slog.Value {
-	return slog.GroupValue(slog.String("username", c.Username), slog.Bool("password_set", c.Password != ""))
+	return slog.GroupValue(slog.String("username", c.Username), slog.Bool("password_set", c.Password() != ""))
 }
 
 // String keeps the password out of fmt output.
@@ -264,7 +273,8 @@ func (c Credentials) GoString() string {
 }
 
 // DBCredentials reads fields username and password from
-// <kv mount>/data/<db credentials path>, cached like setup-tokens. It returns
+// <kv mount>/data/<db credentials path>, cached like setup-tokens, so a
+// rotated password is served until the cache TTL expires. It returns
 // ErrNotConfigured when VAULT_DB_CREDENTIALS_PATH is unset.
 func (c *Client) DBCredentials(ctx context.Context) (Credentials, error) {
 	if c.cfg.DBCredentialsPath == "" {
@@ -274,7 +284,8 @@ func (c *Client) DBCredentials(ctx context.Context) (Credentials, error) {
 	if err != nil {
 		return Credentials{}, fmt.Errorf("db credentials: %w", err)
 	}
-	return Credentials{Username: v[0], Password: v[1]}, nil
+	password := v[1]
+	return Credentials{Username: v[0], password: &password}, nil
 }
 
 // subscriptionPath is unescaped: the client escapes the URL path, and the
