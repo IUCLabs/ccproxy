@@ -34,7 +34,10 @@ logged.
 
 Every other path returns 404. `/readyz` returns 503 while neither `DB_HOST`
 nor `DEV_CONFIG_FILE` is set, until the first Vault login succeeds when Vault is configured, or
-while the database is not open or does not answer a ping when `DB_HOST` is set.
+until the database has first been opened when `DB_HOST` is set. A database that
+stops answering pings after that does not make the replica unready, so during
+an outage the Service keeps routing to it and cached keys keep working through
+the stale grace.
 On SIGINT or SIGTERM the server stops accepting connections and
 waits up to `DRAIN_TIMEOUT` for requests in flight, so streamed responses can
 finish. A second signal ends it at once. In Kubernetes, set
@@ -83,20 +86,21 @@ during an outage is used once `VAULT_CACHE_TTL` expires; a retry after the
 database rejected the password reads Vault past the cache.
 
 Once open, the database is pinged every 10 seconds. After a minute of failed
-pings ccproxy opens a new pool with credentials read from Vault past the cache
+pings, logged when they start and stop failing, ccproxy opens a new pool with credentials read from Vault past the cache
 and swaps it in; the old pool keeps serving until then, and a lookup that
 lands on it just as it is closed is retried on the new one. A rotated password
 leaves the old pool's open sessions working, so pings can keep passing while
 new connections are refused: as soon as a ping or key lookup is refused for
 its credentials (SQLSTATE `28P01` or `28000`), ccproxy reopens the pool the
-same way, at most once every 30 seconds, without a restart.
+same way, at most once every 30 seconds, without a restart. The old pool is
+closed in the background once its connections in use are returned.
 
 ### Keys
 
 With `DB_HOST` set, a request's key must start with `sk-ccp-`; its SHA-256 is
 looked up in the store. The key must be neither revoked nor expired and its
-role must exist. The request uses the role's first subscription; a role
-without subscriptions gets a 503. Each replica caches an accepted key for 30
+role must exist. The request uses the first of the role's subscriptions that is
+enabled; a role without an enabled subscription gets a 503. Each replica caches an accepted key for 30
 seconds and a rejected one for 5 seconds, so a revocation takes effect within
 30 seconds. A cached key past its expiry is rejected without a lookup.
 

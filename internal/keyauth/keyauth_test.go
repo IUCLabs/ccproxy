@@ -26,6 +26,8 @@ type fakeStore struct {
 	mu      sync.Mutex
 	keys    map[string]store.Key
 	roles   map[string]store.Role
+	subs    map[string]store.Subscription
+	subGets int
 	err     error
 	lookups int
 	block   chan struct{}
@@ -39,6 +41,10 @@ func newFakeStore(now time.Time) *fakeStore {
 			string(hashOf(goodKey)): {ID: "k1", Role: "agents", ExpiresAt: now.Add(time.Hour)},
 		},
 		roles: map[string]store.Role{"agents": {Name: "agents", Subscriptions: []string{subName, "other@example.com"}}},
+		subs: map[string]store.Subscription{
+			subName:             {Name: subName, Enabled: true},
+			"other@example.com": {Name: "other@example.com", Enabled: true},
+		},
 	}
 }
 
@@ -81,6 +87,20 @@ func (f *fakeStore) GetRole(_ context.Context, name string) (store.Role, error) 
 		return store.Role{}, store.ErrNotFound
 	}
 	return r, nil
+}
+
+func (f *fakeStore) GetSubscription(_ context.Context, name string) (store.Subscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.subGets++
+	if f.err != nil {
+		return store.Subscription{}, f.err
+	}
+	sub, ok := f.subs[name]
+	if !ok {
+		return store.Subscription{}, store.ErrNotFound
+	}
+	return sub, nil
 }
 
 func (f *fakeStore) set(fn func(f *fakeStore)) {
@@ -326,6 +346,88 @@ func TestCacheBounded(t *testing.T) {
 	if _, ok := a.cache[[sha256.Size]byte(hashOf(goodKey))]; !ok || len(a.cache) != 1 {
 		t.Errorf("cache = %d entries, want expired entries swept and the new key cached", len(a.cache))
 	}
+}
+
+func TestCacheFullOfRejectedKeysStillCachesAcceptedOnes(t *testing.T) {
+	c := &clock{now: time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)}
+	s := newFakeStore(c.now)
+	a := New(s, slog.New(slog.DiscardHandler), Options{Now: c.Now, MaxEntries: 2})
+	for _, k := range []string{"a", "b"} {
+		wantErr(t, a, Prefix+k, proxy.ErrInvalidKey)
+	}
+	// both rejections are still fresh, so the sweep frees nothing
+	wantPrincipal(t, a, goodKey)
+	if _, ok := a.cache[[sha256.Size]byte(hashOf(goodKey))]; !ok || len(a.cache) != 2 {
+		t.Fatalf("cache = %d entries, want the accepted key cached in place of a rejected one", len(a.cache))
+	}
+	before := s.count()
+	wantPrincipal(t, a, goodKey)
+	if s.count() != before {
+		t.Error("accepted key looked up again: not cached")
+	}
+
+	// a rejected key never evicts an accepted one
+	s.set(func(f *fakeStore) { f.keys[string(hashOf(Prefix+"two"))] = f.keys[string(hashOf(goodKey))] })
+	wantPrincipal(t, a, Prefix+"two")
+	wantErr(t, a, Prefix+"c", proxy.ErrInvalidKey)
+	for _, k := range []string{goodKey, Prefix + "two"} {
+		if _, ok := a.cache[[sha256.Size]byte(hashOf(k))]; !ok {
+			t.Errorf("accepted key %q evicted", k)
+		}
+	}
+}
+
+func TestUsesFirstEnabledSubscription(t *testing.T) {
+	a, s, _, _ := setup(t)
+	s.set(func(f *fakeStore) {
+		f.subs[subName] = store.Subscription{Name: subName}
+		f.roles["agents"] = store.Role{Name: "agents", Subscriptions: []string{"gone@example.com", subName, "other@example.com"}}
+	})
+	p, err := a.Authenticate(t.Context(), goodKey)
+	if err != nil || p.Subscription != "other@example.com" {
+		t.Errorf("Authenticate() = %q, %v; want the first enabled subscription", p.Subscription, err)
+	}
+}
+
+func TestNoEnabledSubscriptionIsCached(t *testing.T) {
+	a, s, c, _ := setup(t)
+	s.set(func(f *fakeStore) {
+		for name, sub := range f.subs {
+			sub.Enabled = false
+			f.subs[name] = sub
+		}
+	})
+	wantErr(t, a, goodKey, ErrNoSubscription)
+	wantErr(t, a, goodKey, ErrNoSubscription)
+	s.set(func(f *fakeStore) {
+		if f.lookups != 1 || f.subGets != 2 {
+			t.Errorf("key, subscription lookups = %d, %d; want 1, 2: the result is cached", f.lookups, f.subGets)
+		}
+		f.subs["other@example.com"] = store.Subscription{Name: "other@example.com", Enabled: true}
+	})
+	c.advance(DefaultPositiveTTL)
+	p, err := a.Authenticate(t.Context(), goodKey)
+	if err != nil || p.Subscription != "other@example.com" {
+		t.Errorf("Authenticate() after re-enabling = %q, %v; want the enabled subscription", p.Subscription, err)
+	}
+}
+
+func TestSubscriptionLookupFailureFailsClosed(t *testing.T) {
+	a, s, _, _ := setup(t)
+	s.roles["agents"] = store.Role{Name: "agents", Subscriptions: []string{"broken"}}
+	s.subs = nil
+	failing := &subFailStore{fakeStore: s}
+	a.store = failing
+	wantErr(t, a, goodKey, errDown)
+	if _, ok := a.cache[[sha256.Size]byte(hashOf(goodKey))]; ok {
+		t.Error("a key whose subscription lookup failed was cached")
+	}
+}
+
+type subFailStore struct{ *fakeStore }
+
+func (subFailStore) GetSubscription(context.Context, string) (store.Subscription, error) {
+	return store.Subscription{}, errDown
 }
 
 func TestOutageServesStaleWithoutLookupDuringBackOff(t *testing.T) {

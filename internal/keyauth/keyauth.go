@@ -30,13 +30,19 @@ const (
 	DefaultMaxEntries    = 100_000
 )
 
-// ErrNoSubscription reports a valid key whose role names no subscription.
-var ErrNoSubscription = errors.New("key's role has no subscriptions")
+// ErrNoSubscription reports a valid key whose role names no enabled
+// subscription.
+var ErrNoSubscription = errors.New("key's role has no enabled subscription")
+
+// maxEvictProbes bounds the search for a rejected key to evict for an
+// accepted one, so a cache full of accepted keys costs O(1) per miss.
+const maxEvictProbes = 64
 
 // Store is the part of *store.Store the authenticator reads.
 type Store interface {
 	LookupKey(ctx context.Context, hash []byte) (store.Key, error)
 	GetRole(ctx context.Context, name string) (store.Role, error)
+	GetSubscription(ctx context.Context, name string) (store.Subscription, error)
 }
 
 // Options tune the cache. Zero fields take the defaults.
@@ -53,7 +59,8 @@ type Options struct {
 	StaleGrace time.Duration
 	// LookupTimeout bounds one database lookup.
 	LookupTimeout time.Duration
-	// MaxEntries bounds the cache; past it new results are not cached.
+	// MaxEntries bounds the cache; past it an accepted key evicts a rejected
+	// one, and otherwise new results are not cached.
 	MaxEntries int
 	// Now replaces time.Now in tests.
 	Now func() time.Time
@@ -168,9 +175,18 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 		return entry{}, err
 	}
 	e := entry{valid: true, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
-	// selection across a role's subscriptions comes later; use the first
-	if len(role.Subscriptions) > 0 {
-		e.principal.Subscription = role.Subscriptions[0]
+	for _, name := range role.Subscriptions {
+		sub, err := a.store.GetSubscription(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return entry{}, err
+		}
+		if sub.Enabled {
+			e.principal.Subscription = sub.Name
+			break
+		}
 	}
 	return a.put(hash, e), nil
 }
@@ -220,7 +236,9 @@ func (a *Authenticator) setFailed(err error) {
 
 // put caches e and returns it. A full cache is swept of entries that can no
 // longer answer, at most once per NegativeTTL so a flood of unknown keys does
-// not sweep on every request; if it is still full, e is not cached.
+// not sweep on every request; if it is still full, an accepted e evicts a
+// rejected entry, so such a flood cannot keep accepted keys out, and
+// otherwise e is not cached.
 func (a *Authenticator) put(hash [sha256.Size]byte, e entry) entry {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -234,10 +252,26 @@ func (a *Authenticator) put(hash [sha256.Size]byte, e entry) entry {
 				}
 			}
 		}
-		if len(a.cache) >= a.opts.MaxEntries {
+		if len(a.cache) >= a.opts.MaxEntries && (!e.valid || !a.evictRejected()) {
 			return e
 		}
 	}
 	a.cache[hash] = e
 	return e
+}
+
+// evictRejected deletes one cached rejected key, probing at most
+// maxEvictProbes entries, and reports whether it found one.
+func (a *Authenticator) evictRejected() bool {
+	probes := 0
+	for h, old := range a.cache {
+		if !old.valid {
+			delete(a.cache, h)
+			return true
+		}
+		if probes++; probes >= maxEvictProbes {
+			break
+		}
+	}
+	return false
 }

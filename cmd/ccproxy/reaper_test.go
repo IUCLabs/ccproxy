@@ -192,3 +192,42 @@ func TestRedactingStorePurgeKeys(t *testing.T) {
 		t.Error("purger() before open is not nil")
 	}
 }
+
+func TestDBOpenerPurgeSignalsAuthFailure(t *testing.T) {
+	p := &fakePurger{err: redactErr(connectAuthErr("28P01", ""), "")}
+	o := newDBOpener(nil, discardLog())
+	o.store = p
+	if _, _, err := o.purger().PurgeKeys(t.Context(), reaperNow); !errors.Is(err, errDBAuth) {
+		t.Fatalf("PurgeKeys err = %v, want errDBAuth", err)
+	}
+	select {
+	case <-o.authFailed:
+	default:
+		t.Error("a purge refused for its credentials did not signal a reopen")
+	}
+}
+
+func TestDBOpenerPurgeRetriesOnStoreSwappedMidCall(t *testing.T) {
+	fresh := &fakePurger{n: 4, ran: true}
+	o := newDBOpener(nil, discardLog())
+	old := &swappingPurger{fakePurger: fakePurger{err: errors.New("closed pool")}, swap: func() {
+		o.mu.Lock()
+		o.store = fresh
+		o.mu.Unlock()
+	}}
+	o.store = old
+	n, ran, err := o.purger().PurgeKeys(t.Context(), reaperNow)
+	if err != nil || n != 4 || !ran {
+		t.Errorf("PurgeKeys across a swap = %d, %v, %v; want the new store's answer", n, ran, err)
+	}
+}
+
+type swappingPurger struct {
+	fakePurger
+	swap func()
+}
+
+func (s *swappingPurger) PurgeKeys(ctx context.Context, cutoff time.Time) (int64, bool, error) {
+	s.swap()
+	return s.fakePurger.PurgeKeys(ctx, cutoff)
+}

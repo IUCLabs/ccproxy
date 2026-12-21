@@ -43,6 +43,10 @@ func (f *fakeStore) GetRole(context.Context, string) (store.Role, error) {
 	return store.Role{Name: "agents"}, f.lookupErr
 }
 
+func (f *fakeStore) GetSubscription(_ context.Context, name string) (store.Subscription, error) {
+	return store.Subscription{Name: name, Enabled: true}, f.lookupErr
+}
+
 type fakeCreds struct {
 	creds     vault.Credentials
 	err       error
@@ -244,16 +248,24 @@ func TestDBOpenerCancelsSlowAttemptOnShutdown(t *testing.T) {
 	}
 }
 
-func TestDBOpenerReadyPing(t *testing.T) {
+// A replica stays ready through a database outage once the store has been
+// opened, so the Service keeps routing to it and cached keys keep working.
+func TestDBOpenerReadyDespiteFailingPing(t *testing.T) {
 	s := &fakeStore{pingErr: errors.New("server closed the connection")}
 	o := newDBOpener(func(context.Context, bool) (dbStore, error) { return s, nil }, discardLog())
+	if err := o.Ready(); !errors.Is(err, errDBNotOpen) {
+		t.Errorf("Ready() before open = %v, want errDBNotOpen", err)
+	}
 	runToOpen(t, o)
-	if err := o.Ready(); !errors.Is(err, errDBUnreachable) {
-		t.Errorf("Ready() = %v, want errDBUnreachable", err)
+	if err := o.Ready(); err != nil {
+		t.Errorf("Ready() with a failing ping = %v, want nil", err)
+	}
+	if err := o.ping(); !errors.Is(err, errDBUnreachable) {
+		t.Errorf("ping() = %v, want errDBUnreachable", err)
 	}
 	s.pingErr = nil
-	if err := o.Ready(); err != nil {
-		t.Errorf("Ready() = %v, want nil", err)
+	if err := o.ping(); err != nil {
+		t.Errorf("ping() = %v, want nil", err)
 	}
 	o.Close()
 	if err := o.Ready(); !errors.Is(err, errDBNotOpen) {
@@ -261,7 +273,7 @@ func TestDBOpenerReadyPing(t *testing.T) {
 	}
 }
 
-func TestDBOpenerReadyLogsPingStateChanges(t *testing.T) {
+func TestDBOpenerPingLogsStateChanges(t *testing.T) {
 	const password = "s3cr/et@pw"
 	s := &fakeStore{}
 	creds := &fakeCreds{creds: vault.NewCredentials("ccproxy", password)}
@@ -274,14 +286,14 @@ func TestDBOpenerReadyLogsPingStateChanges(t *testing.T) {
 
 	s.pingErr = errors.New("ping failed for password " + password)
 	for range 3 {
-		if err := o.Ready(); !errors.Is(err, errDBUnreachable) {
-			t.Fatalf("Ready() = %v, want errDBUnreachable", err)
+		if err := o.ping(); !errors.Is(err, errDBUnreachable) {
+			t.Fatalf("ping() = %v, want errDBUnreachable", err)
 		}
 	}
 	s.pingErr = nil
 	for range 3 {
-		if err := o.Ready(); err != nil {
-			t.Fatalf("Ready() = %v, want nil", err)
+		if err := o.ping(); err != nil {
+			t.Fatalf("ping() = %v, want nil", err)
 		}
 	}
 	out := buf.String()
@@ -366,6 +378,7 @@ func TestDBOpenerReopensAfterSustainedPingFailure(t *testing.T) {
 	if opens != 2 {
 		t.Fatalf("opens = %d, want one reopen", opens)
 	}
+	o.closing.Wait()
 	if old.closed.Load() != 1 {
 		t.Errorf("old store closed %d times, want once", old.closed.Load())
 	}
@@ -655,6 +668,7 @@ func TestDBOpenerReopensOnAuthFailureWhilePingsPass(t *testing.T) {
 			t.Errorf("reopen %d did not refresh the Vault credentials", i)
 		}
 	}
+	o.closing.Wait()
 	if opened[0].closed.Load() != 1 || opened[1].closed.Load() != 1 {
 		t.Error("replaced stores not closed")
 	}
@@ -684,6 +698,56 @@ func TestDBOpenerIgnoresAuthFailureFromReplacedStore(t *testing.T) {
 	default:
 		t.Error("the open store's auth failure was not signalled")
 	}
+}
+
+// Closing a replaced pool waits for its acquired connections, so it must not
+// hold up Run; Close still waits for it.
+func TestDBOpenerClosesReplacedStoreAsynchronously(t *testing.T) {
+	release := make(chan struct{})
+	old := &blockingCloseStore{release: release}
+	fresh := &fakeStore{}
+	o := newDBOpener(func(context.Context, bool) (dbStore, error) { return fresh, nil }, discardLog())
+	o.store = old
+	swapped := make(chan bool, 1)
+	go func() { swapped <- o.openStore(t.Context(), true) }()
+	select {
+	case ok := <-swapped:
+		if !ok {
+			t.Fatal("openStore failed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("openStore blocked on closing the replaced store")
+	}
+	close(o.done)
+	closed := make(chan struct{})
+	go func() {
+		o.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned before the replaced store finished closing")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return once the replaced store closed")
+	}
+	if old.closed.Load() != 1 || fresh.closed.Load() != 1 {
+		t.Errorf("closed old, fresh = %d, %d; want 1, 1", old.closed.Load(), fresh.closed.Load())
+	}
+}
+
+type blockingCloseStore struct {
+	fakeStore
+	release chan struct{}
+}
+
+func (b *blockingCloseStore) Close() {
+	<-b.release
+	b.fakeStore.Close()
 }
 
 func TestDBOpenerRetriesOnStoreSwappedMidCall(t *testing.T) {

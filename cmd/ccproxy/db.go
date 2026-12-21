@@ -145,6 +145,11 @@ func (s redactingStore) GetRole(ctx context.Context, name string) (store.Role, e
 	return r, s.redact(err)
 }
 
+func (s redactingStore) GetSubscription(ctx context.Context, name string) (store.Subscription, error) {
+	sub, err := s.dbStore.GetSubscription(ctx, name)
+	return sub, s.redact(err)
+}
+
 func openStore(ctx context.Context, dsn string, log *slog.Logger) (dbStore, error) {
 	s, err := store.Open(ctx, dsn, store.Options{
 		Logger:         log,
@@ -179,6 +184,8 @@ type dbOpener struct {
 	done chan struct{}
 	// authFailed holds one pending signal that the open store's credentials were rejected.
 	authFailed chan struct{}
+	// closing tracks replaced stores still closing, so Close can wait for them.
+	closing sync.WaitGroup
 
 	mu          sync.Mutex
 	store       dbStore
@@ -242,7 +249,7 @@ func (o *dbOpener) Run(ctx context.Context) {
 		if woke {
 			continue
 		}
-		if o.Ready() == nil {
+		if o.ping() == nil {
 			failingSince = time.Time{}
 			continue
 		}
@@ -318,14 +325,15 @@ func (o *dbOpener) openStore(ctx context.Context, refresh bool) bool {
 			old := o.store
 			o.store = s
 			o.openedAt = o.now()
-			o.mu.Unlock()
-			// signals raised by the old store are stale now
+			// old store's signals are stale; drained under mu, as signalAuthFailure sends
 			select {
 			case <-o.authFailed:
 			default:
 			}
+			o.mu.Unlock()
 			if old != nil {
-				old.Close()
+				// pgxpool.Close waits for acquired conns, which a purge can hold for minutes
+				o.closing.Go(old.Close)
 			}
 			o.log.Info("database open")
 			return true
@@ -374,7 +382,9 @@ func withStore[T any](o *dbOpener, f func(dbStore) (T, error)) (T, error) {
 }
 
 func (o *dbOpener) signalAuthFailure(s dbStore) {
-	if cur, err := o.current(); err != nil || cur != s {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.store == nil || o.store != s {
 		return
 	}
 	select {
@@ -393,9 +403,23 @@ func (o *dbOpener) GetRole(ctx context.Context, name string) (store.Role, error)
 	return withStore(o, func(s dbStore) (store.Role, error) { return s.GetRole(ctx, name) })
 }
 
-// Ready reports whether the store is open and answers a ping. It logs only
-// when the ping starts or stops failing, not on every probe.
+// GetSubscription implements keyauth.Store on whichever store is open.
+func (o *dbOpener) GetSubscription(ctx context.Context, name string) (store.Subscription, error) {
+	return withStore(o, func(s dbStore) (store.Subscription, error) { return s.GetSubscription(ctx, name) })
+}
+
+// Ready reports whether the store has been opened. A failing ping does not
+// make the replica unready: in a database outage every replica would leave
+// the Service and cached keys could not be served through the stale grace.
+// Run pings and reopens the store meanwhile.
 func (o *dbOpener) Ready() error {
+	_, err := o.current()
+	return err
+}
+
+// ping reports whether the open store answers a ping. It logs only when the
+// ping starts or stops failing, not on every call.
+func (o *dbOpener) ping() error {
 	ctx, cancel := context.WithTimeout(context.Background(), o.pingTimeout)
 	defer cancel()
 	_, err := withStore(o, func(s dbStore) (struct{}, error) { return struct{}{}, s.Ping(ctx) })
@@ -418,8 +442,9 @@ func (o *dbOpener) Ready() error {
 	return nil
 }
 
-// Close waits for Run to return, then closes the store if it was opened. The
-// caller cancels Run's context first.
+// Close waits for Run to return, then closes the store if it was opened and
+// waits for replaced stores to finish closing. The caller cancels Run's
+// context first.
 func (o *dbOpener) Close() {
 	<-o.done
 	o.mu.Lock()
@@ -429,6 +454,7 @@ func (o *dbOpener) Close() {
 	if s != nil {
 		s.Close()
 	}
+	o.closing.Wait()
 }
 
 // readiness combines the key source, Vault and database checks; nil checks
