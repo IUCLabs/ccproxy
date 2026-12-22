@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/hmac"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,6 +140,22 @@ func (is *issuer) claims(mod func(map[string]any)) map[string]any {
 		mod(c)
 	}
 	return c
+}
+
+// settleKeyFetches waits for go-oidc to release its last JWKS fetch, which it
+// does after waking callers; until then later callers reuse that result.
+func settleKeyFetches(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if !bytes.Contains(buf[:runtime.Stack(buf, true)], []byte("(*RemoteKeySet).keysFromRemote.func1")) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("jwks fetch still in flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func newVerifier(t *testing.T, is *issuer) *Verifier {
@@ -313,6 +331,7 @@ func TestVerifyKeysUnavailable(t *testing.T) {
 		t.Errorf("jwks requests = %d, want 1 within the interval", n)
 	}
 
+	settleKeyFetches(t)
 	is.keysDown.Store(false)
 	now = now.Add(DefaultBackoff)
 	if _, err := v.Verify(context.Background(), raw); err != nil {
@@ -358,6 +377,7 @@ func TestVerifyJWKSRefreshInterval(t *testing.T) {
 		t.Errorf("jwks requests = %d, want 1 within the interval", n)
 	}
 
+	settleKeyFetches(t)
 	now = now.Add(DefaultBackoff)
 	if _, err := v.Verify(context.Background(), rotated); err != nil {
 		t.Fatalf("Verify rotated key after interval: %v", err)
@@ -381,6 +401,7 @@ func TestVerifyBadJWKSBody(t *testing.T) {
 					t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
 				}
 			}
+			settleKeyFetches(t)
 			is.keysBody.Store(nil)
 			now = now.Add(DefaultBackoff)
 			if _, err := v.Verify(context.Background(), raw); err != nil {
@@ -471,6 +492,7 @@ func TestVerifyConcurrentRotation(t *testing.T) {
 		} else {
 			is.rotated.Store(nil)
 		}
+		settleKeyFetches(t)
 		off.Add(int64(DefaultBackoff))
 		var wg sync.WaitGroup
 		for range workers {
@@ -574,6 +596,7 @@ func TestVerifyUndecodableJWKSKey(t *testing.T) {
 	if _, err := v.Verify(context.Background(), signKid(t, other, "a", is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
 		t.Fatalf("Verify rotated kid err = %v, want ErrIssuerUnavailable within the interval", err)
 	}
+	settleKeyFetches(t)
 	is.keysBody.Store(nil)
 	now = now.Add(DefaultBackoff)
 	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); err != nil {
