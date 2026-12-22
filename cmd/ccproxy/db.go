@@ -147,8 +147,8 @@ func (s redactingStore) GetRole(ctx context.Context, name string) (store.Role, e
 	return r, s.redact(err)
 }
 
-func (s redactingStore) GetSubscription(ctx context.Context, name string) (store.Subscription, error) {
-	sub, err := s.dbStore.GetSubscription(ctx, name)
+func (s redactingStore) GetSubscription(ctx context.Context, alias string) (store.Subscription, error) {
+	sub, err := s.dbStore.GetSubscription(ctx, alias)
 	return sub, s.redact(err)
 }
 
@@ -411,8 +411,8 @@ func (o *dbOpener) GetRole(ctx context.Context, name string) (store.Role, error)
 }
 
 // GetSubscription implements keyauth.Store on whichever store is open.
-func (o *dbOpener) GetSubscription(ctx context.Context, name string) (store.Subscription, error) {
-	return withStore(o, func(s dbStore) (store.Subscription, error) { return s.GetSubscription(ctx, name) })
+func (o *dbOpener) GetSubscription(ctx context.Context, alias string) (store.Subscription, error) {
+	return withStore(o, func(s dbStore) (store.Subscription, error) { return s.GetSubscription(ctx, alias) })
 }
 
 // CreateKey implements exchange.Store on whichever store is open.

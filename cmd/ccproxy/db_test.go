@@ -43,8 +43,8 @@ func (f *fakeStore) GetRole(context.Context, string) (store.Role, error) {
 	return store.Role{Name: "agents"}, f.lookupErr
 }
 
-func (f *fakeStore) GetSubscription(_ context.Context, name string) (store.Subscription, error) {
-	return store.Subscription{Name: name, Enabled: true}, f.lookupErr
+func (f *fakeStore) GetSubscription(_ context.Context, alias string) (store.Subscription, error) {
+	return store.Subscription{Alias: alias, Enabled: true}, f.lookupErr
 }
 
 func (f *fakeStore) CreateKey(_ context.Context, n store.NewKey) (store.Key, error) {

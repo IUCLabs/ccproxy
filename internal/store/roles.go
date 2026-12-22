@@ -9,7 +9,8 @@ import (
 
 // Role grants callers matching its bindings keys that use its subscriptions.
 type Role struct {
-	Name          string
+	Name string
+	// Subscriptions lists subscription aliases, in order of preference.
 	Subscriptions []string
 	// TTL is the default key lifetime and MaxTTL the ceiling a caller may ask
 	// for; both are whole seconds.
@@ -24,7 +25,7 @@ type Role struct {
 	UpdatedAt            time.Time
 }
 
-// LogValue logs the subscription count, not the names, which can be emails.
+// LogValue logs the subscription count rather than the aliases.
 func (r Role) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("name", r.Name),
@@ -57,14 +58,14 @@ func (r Role) Validate() error {
 		return invalidf("max_keys_per_client must not be negative")
 	}
 	seen := map[string]bool{}
-	for _, name := range r.Subscriptions {
-		if err := ValidateSubscriptionName(name); err != nil {
+	for _, alias := range r.Subscriptions {
+		if err := ValidateAlias(alias); err != nil {
 			return err
 		}
-		if seen[name] {
+		if seen[alias] {
 			return invalidf("subscriptions has a duplicate entry")
 		}
-		seen[name] = true
+		seen[alias] = true
 	}
 	for field, list := range map[string][]string{
 		"bound_service_accounts": r.BoundServiceAccounts,
@@ -94,7 +95,7 @@ func scanRole(row interface{ Scan(...any) error }) (Role, error) {
 }
 
 // PutRole creates or replaces a role by name and returns the stored row. Every
-// subscription it names must exist.
+// subscription alias it lists must exist.
 func (s *Store) PutRole(ctx context.Context, r Role) (Role, error) {
 	if err := r.Validate(); err != nil {
 		return Role{}, err
@@ -107,7 +108,7 @@ func (s *Store) PutRole(ctx context.Context, r Role) (Role, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// KEY SHARE holds off a concurrent DeleteSubscription until this commits.
-	rows, err := tx.Query(ctx, `SELECT name FROM subscriptions WHERE name = ANY ($1) FOR KEY SHARE`, subs)
+	rows, err := tx.Query(ctx, `SELECT alias FROM subscriptions WHERE alias = ANY ($1) FOR KEY SHARE`, subs)
 	if err != nil {
 		return Role{}, mapErr(err)
 	}
@@ -120,7 +121,7 @@ func (s *Store) PutRole(ctx context.Context, r Role) (Role, error) {
 		return Role{}, mapErr(err)
 	}
 	if missing := len(subs) - found; missing > 0 {
-		return Role{}, fmt.Errorf("%w: role names %d unknown subscription(s)", ErrInvalid, missing)
+		return Role{}, fmt.Errorf("%w: role lists %d unknown subscription(s)", ErrInvalid, missing)
 	}
 
 	got, err := scanRole(tx.QueryRow(ctx, `

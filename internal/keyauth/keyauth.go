@@ -72,7 +72,7 @@ const maxEvictProbes = 64
 type Store interface {
 	LookupKey(ctx context.Context, hash []byte) (store.Key, error)
 	GetRole(ctx context.Context, name string) (store.Role, error)
-	GetSubscription(ctx context.Context, name string) (store.Subscription, error)
+	GetSubscription(ctx context.Context, alias string) (store.Subscription, error)
 }
 
 // Options tune the cache. Zero fields take the defaults.
@@ -209,8 +209,8 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 		return entry{}, err
 	}
 	e := entry{valid: true, id: k.ID, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
-	for _, name := range role.Subscriptions {
-		sub, err := a.store.GetSubscription(ctx, name)
+	for _, alias := range role.Subscriptions {
+		sub, err := a.store.GetSubscription(ctx, alias)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}

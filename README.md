@@ -111,8 +111,10 @@ closed in the background once its connections in use are returned.
 
 With `DB_HOST` set, a request's key must start with `sk-ccp-`; its SHA-256 is
 looked up in the store. The key must be neither revoked nor expired and its
-role must exist. The request uses the first of the role's subscriptions that is
-enabled; a role without an enabled subscription gets a 503. Each replica caches an accepted key for 30
+role must exist. A role lists subscriptions by alias, never by name, so a
+subscription's name can change without touching its roles. The request uses
+the first of the role's subscriptions that is enabled; a role without an
+enabled subscription gets a 503. Each replica caches an accepted key for 30
 seconds and a rejected one for 5 seconds, so a revocation takes effect within
 30 seconds. A cached key past its expiry is rejected without a lookup.
 
