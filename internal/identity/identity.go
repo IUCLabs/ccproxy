@@ -3,16 +3,22 @@
 package identity
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/IUCLabs/ccproxy/internal/store"
 )
@@ -89,9 +95,10 @@ type Verifier struct {
 	backoff  time.Duration
 	now      func() time.Time
 
-	mu       sync.Mutex
-	verifier *oidc.IDTokenVerifier
-	failedAt time.Time
+	discovery singleflight.Group
+	mu        sync.Mutex
+	verifier  *oidc.IDTokenVerifier
+	failedAt  time.Time
 }
 
 // New returns a Verifier for tokens from issuer whose aud includes audience.
@@ -116,9 +123,22 @@ func New(issuer, audience string, opts Options) (*Verifier, error) {
 	return &Verifier{issuer: issuer, audience: audience, client: client, backoff: opts.Backoff, now: time.Now}, nil
 }
 
-// get holds the lock across discovery: exchanges are rare, and waiters would
-// otherwise only queue behind the same request.
-func (v *Verifier) get() (*oidc.IDTokenVerifier, error) {
+// get shares one discovery between concurrent callers; each waits only as
+// long as its own ctx allows.
+func (v *Verifier) get(ctx context.Context) (*oidc.IDTokenVerifier, error) {
+	ch := v.discovery.DoChan("", func() (any, error) { return v.discover() })
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %v", ErrIssuerUnavailable, ctx.Err())
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*oidc.IDTokenVerifier), nil
+	}
+}
+
+func (v *Verifier) discover() (*oidc.IDTokenVerifier, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.verifier != nil {
@@ -127,7 +147,7 @@ func (v *Verifier) get() (*oidc.IDTokenVerifier, error) {
 	if !v.failedAt.IsZero() && v.now().Sub(v.failedAt) < v.backoff {
 		return nil, ErrIssuerUnavailable
 	}
-	// The provider keeps this context for JWKS refreshes, so it must not expire.
+	// Detached from callers so one cancelled request cannot fail discovery for all.
 	p, err := oidc.NewProvider(oidc.ClientContext(context.Background(), v.client), v.issuer)
 	var meta struct {
 		JWKSURL string   `json:"jwks_uri"`
@@ -145,8 +165,11 @@ func (v *Verifier) get() (*oidc.IDTokenVerifier, error) {
 		return nil, fmt.Errorf("%w: %v", ErrIssuerUnavailable, err)
 	}
 	jwksClient := *v.client
-	jwksClient.Transport = &jwksTransport{base: v.client.Transport, interval: v.backoff, now: v.now}
-	keys := keySet{oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), &jwksClient), meta.JWKSURL)}
+	transport := &jwksTransport{base: v.client.Transport, interval: v.backoff, now: v.now}
+	jwksClient.Transport = transport
+	// Each hop would count as a fetch against the interval, so redirects fail the fetch.
+	jwksClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	keys := keySet{oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), &jwksClient), meta.JWKSURL), transport}
 	algs := slices.DeleteFunc(meta.Algs, func(a string) bool { return !signingAlgs[a] })
 	v.verifier = oidc.NewVerifier(v.issuer, keys, &oidc.Config{ClientID: v.audience, Now: v.now, SupportedSigningAlgs: algs})
 	return v.verifier, nil
@@ -165,6 +188,9 @@ var (
 	errJWKSThrottled   = errors.New("jwks refreshed too recently")
 )
 
+// maxJWKSBytes bounds a JWKS response body.
+const maxJWKSBytes = 1 << 20
+
 // jwksTransport spaces JWKS fetches: go-oidc refetches on every unknown or
 // bad signature, which unauthenticated callers could otherwise drive.
 type jwksTransport struct {
@@ -175,6 +201,15 @@ type jwksTransport struct {
 	mu      sync.Mutex
 	last    time.Time
 	lastErr error
+	kids    map[string]bool
+}
+
+// knows reports whether the last good fetch held kid; an empty kid is
+// checked against every key, so it counts as known.
+func (t *jwksTransport) knows(kid string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.kids != nil && (kid == "" || t.kids[kid])
 }
 
 func (t *jwksTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -191,27 +226,71 @@ func (t *jwksTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		base = http.DefaultTransport
 	}
 	resp, err := base.RoundTrip(req)
-	if err == nil && resp.StatusCode != http.StatusOK {
-		_ = resp.Body.Close()
-		resp, err = nil, fmt.Errorf("status %s", resp.Status)
+	var kids map[string]bool
+	if err == nil {
+		resp, kids, err = readJWKS(resp)
 	}
 	t.last, t.lastErr = t.now(), nil
 	if err != nil {
 		t.lastErr = fmt.Errorf("%w: %w", errJWKSUnavailable, err)
 		return nil, t.lastErr
 	}
+	t.kids = kids
 	return resp, nil
+}
+
+// readJWKS reads and checks the body here so a bad response counts as an
+// outage rather than surfacing later as a signature failure.
+func readJWKS(resp *http.Response) (*http.Response, map[string]bool, error) {
+	body := resp.Body
+	defer func() { _ = body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("status %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(body, maxJWKSBytes+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read body: %w", err)
+	}
+	if len(data) > maxJWKSBytes {
+		return nil, nil, errors.New("body too large")
+	}
+	var set struct {
+		Keys *[]struct {
+			Kid string `json:"kid"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(data, &set); err != nil {
+		return nil, nil, fmt.Errorf("decode body: %w", err)
+	}
+	if set.Keys == nil {
+		return nil, nil, errors.New("body has no keys")
+	}
+	kids := make(map[string]bool, len(*set.Keys))
+	for _, k := range *set.Keys {
+		kids[k.Kid] = true
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	resp.ContentLength = int64(len(data))
+	return resp, kids, nil
 }
 
 type keysUnavailableKey struct{}
 
 // keySet reports fetch failures through the context because go-oidc
 // flattens the KeySet error with %v.
-type keySet struct{ oidc.KeySet }
+type keySet struct {
+	oidc.KeySet
+	transport *jwksTransport
+}
 
 func (k keySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
 	payload, err := k.KeySet.VerifySignature(ctx, jwt)
-	if err != nil && (errors.Is(err, errJWKSUnavailable) || ctx.Err() != nil) {
+	if err == nil {
+		return payload, nil
+	}
+	// A throttled refresh for a kid we have not seen may be a key rotated in since the last fetch.
+	throttled := errors.Is(err, errJWKSThrottled) && !k.transport.knows(jwtKid(jwt))
+	if throttled || errors.Is(err, errJWKSUnavailable) || ctx.Err() != nil {
 		if flag, ok := ctx.Value(keysUnavailableKey{}).(*bool); ok {
 			*flag = true
 		}
@@ -219,10 +298,23 @@ func (k keySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error)
 	return payload, err
 }
 
+func jwtKid(jwt string) string {
+	hdr, _, _ := strings.Cut(jwt, ".")
+	raw, err := base64.RawURLEncoding.DecodeString(hdr)
+	if err != nil {
+		return ""
+	}
+	var h struct {
+		Kid string `json:"kid"`
+	}
+	_ = json.Unmarshal(raw, &h)
+	return h.Kid
+}
+
 // Verify checks raw's signature, issuer, audience, expiry and not-before, and
 // returns the identity it carries.
 func (v *Verifier) Verify(ctx context.Context, raw string) (Identity, error) {
-	iv, err := v.get()
+	iv, err := v.get(ctx)
 	if err != nil {
 		return Identity{}, err
 	}

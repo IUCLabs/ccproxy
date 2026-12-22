@@ -32,6 +32,9 @@ type issuer struct {
 	keysHits  atomic.Int32
 	keysDown  atomic.Bool
 	keysHang  atomic.Bool
+	keysBody  atomic.Pointer[string]
+	keysMoved atomic.Bool
+	discHang  atomic.Bool
 	release   chan struct{}
 	rotated   atomic.Pointer[rsa.PrivateKey]
 }
@@ -46,6 +49,9 @@ func newIssuer(t *testing.T) *issuer {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		is.discovery.Add(1)
+		if is.discHang.Load() {
+			<-is.release
+		}
 		if is.down.Load() {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
@@ -64,6 +70,14 @@ func newIssuer(t *testing.T) *issuer {
 		}
 		if is.keysHang.Load() {
 			<-is.release
+		}
+		if is.keysMoved.Load() {
+			http.Redirect(w, r, "/keys", http.StatusFound)
+			return
+		}
+		if b := is.keysBody.Load(); b != nil {
+			_, _ = w.Write([]byte(*b))
+			return
 		}
 		kid, k := "k1", key
 		if r := is.rotated.Load(); r != nil {
@@ -336,8 +350,8 @@ func TestVerifyJWKSRefreshInterval(t *testing.T) {
 	}
 	is.rotated.Store(other)
 	rotated := signKid(t, other, "k2", is.claims(nil))
-	if _, err := v.Verify(context.Background(), rotated); !errors.Is(err, ErrInvalidToken) {
-		t.Fatalf("Verify err = %v, want ErrInvalidToken within the interval", err)
+	if _, err := v.Verify(context.Background(), rotated); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify err = %v, want ErrIssuerUnavailable within the interval", err)
 	}
 	if n := is.keysHits.Load(); n != 1 {
 		t.Errorf("jwks requests = %d, want 1 within the interval", n)
@@ -349,6 +363,56 @@ func TestVerifyJWKSRefreshInterval(t *testing.T) {
 	}
 	if n := is.keysHits.Load(); n != 2 {
 		t.Errorf("jwks requests = %d, want 2", n)
+	}
+}
+
+func TestVerifyBadJWKSBody(t *testing.T) {
+	for _, body := range []string{"<html>oops</html>", `{"keys":[`, `{}`} {
+		t.Run(body, func(t *testing.T) {
+			is := newIssuer(t)
+			is.keysBody.Store(&body)
+			v := newVerifier(t, is)
+			now := time.Now()
+			v.now = func() time.Time { return now }
+			raw := sign(t, is.key, is.claims(nil))
+			for range 2 {
+				if _, err := v.Verify(context.Background(), raw); !errors.Is(err, ErrIssuerUnavailable) {
+					t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+				}
+			}
+			is.keysBody.Store(nil)
+			now = now.Add(DefaultBackoff)
+			if _, err := v.Verify(context.Background(), raw); err != nil {
+				t.Fatalf("Verify after interval: %v", err)
+			}
+		})
+	}
+}
+
+func TestVerifyJWKSRedirect(t *testing.T) {
+	is := newIssuer(t)
+	is.keysMoved.Store(true)
+	v := newVerifier(t, is)
+	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+	}
+	if n := is.keysHits.Load(); n != 1 {
+		t.Errorf("jwks requests = %d, want 1", n)
+	}
+}
+
+func TestVerifyCancelledDuringDiscovery(t *testing.T) {
+	is := newIssuer(t)
+	is.discHang.Store(true)
+	v := newVerifier(t, is)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := v.Verify(ctx, sign(t, is.key, is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Verify took %v, want it to return on ctx cancel", d)
 	}
 }
 
