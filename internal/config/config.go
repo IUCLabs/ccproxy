@@ -48,6 +48,7 @@ type Config struct {
 	Vault        Vault
 	DB           DB
 	Reaper       Reaper
+	OIDC         OIDC
 }
 
 // DB configures the Postgres store; an empty Host disables it. The username
@@ -135,6 +136,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := c.loadReaper(); err != nil {
+		return Config{}, err
+	}
+	if err := c.loadOIDC(); err != nil {
 		return Config{}, err
 	}
 	return c, nil

@@ -81,6 +81,8 @@ body; only the shutdown drain can end a stream early.
 | `DB_SSLMODE` | `verify-full` | libpq `sslmode`; set `PGSSLROOTCERT` to trust a private CA |
 | `KEY_RETENTION` | `720h` | How long a key is kept after it expires or is revoked before it is deleted, as a Go duration |
 | `KEY_REAPER_INTERVAL` | `1h` | Time between purges of keys past `KEY_RETENTION`, at least `1m`; the first purge starts at a random point in the first interval, and only one replica purges at a time |
+| `OIDC_ISSUER_URL` | unset | Issuer of callers' Vault identity tokens, such as `https://vault.example.com/v1/identity/oidc`; its JWKS checks each token's signature. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
+| `OIDC_AUDIENCE` | `ccproxy` | `aud` a caller's identity token must carry |
 
 ### Database
 
