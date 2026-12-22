@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"crypto"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -28,6 +29,11 @@ type issuer struct {
 	key       *rsa.PrivateKey
 	discovery atomic.Int32
 	down      atomic.Bool
+	keysHits  atomic.Int32
+	keysDown  atomic.Bool
+	keysHang  atomic.Bool
+	release   chan struct{}
+	rotated   atomic.Pointer[rsa.PrivateKey]
 }
 
 func newIssuer(t *testing.T) *issuer {
@@ -36,7 +42,7 @@ func newIssuer(t *testing.T) *issuer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	is := &issuer{key: key}
+	is := &issuer{key: key, release: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		is.discovery.Add(1)
@@ -51,25 +57,48 @@ func newIssuer(t *testing.T) *issuer {
 		})
 	})
 	mux.HandleFunc("GET /keys", func(w http.ResponseWriter, r *http.Request) {
+		is.keysHits.Add(1)
+		if is.keysDown.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		if is.keysHang.Load() {
+			<-is.release
+		}
+		kid, k := "k1", key
+		if r := is.rotated.Load(); r != nil {
+			kid, k = "k2", r
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
-			"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1",
-			"n": b64.EncodeToString(key.N.Bytes()),
-			"e": b64.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			"kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid,
+			"n": b64.EncodeToString(k.N.Bytes()),
+			"e": b64.EncodeToString(big.NewInt(int64(k.E)).Bytes()),
 		}}})
 	})
 	is.srv = httptest.NewServer(mux)
 	t.Cleanup(is.srv.Close)
+	t.Cleanup(func() { close(is.release) })
 	return is
 }
 
-func sign(t *testing.T, key *rsa.PrivateKey, body map[string]any) string {
+func signingInput(t *testing.T, alg, kid string, body map[string]any) string {
 	t.Helper()
-	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+	hdr, _ := json.Marshal(map[string]string{"alg": alg, "typ": "JWT", "kid": kid})
 	payload, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := b64.EncodeToString(hdr) + "." + b64.EncodeToString(payload)
+	return b64.EncodeToString(hdr) + "." + b64.EncodeToString(payload)
+}
+
+func sign(t *testing.T, key *rsa.PrivateKey, body map[string]any) string {
+	t.Helper()
+	return signKid(t, key, "k1", body)
+}
+
+func signKid(t *testing.T, key *rsa.PrivateKey, kid string, body map[string]any) string {
+	t.Helper()
+	in := signingInput(t, "RS256", kid, body)
 	sum := sha256.Sum256([]byte(in))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
 	if err != nil {
@@ -200,6 +229,16 @@ func TestVerifyRejects(t *testing.T) {
 		{"k8s not an object", func() string {
 			return sign(t, is.key, is.claims(func(c map[string]any) { c["k8s"] = "agents/default" }))
 		}},
+		{"no exp", func() string {
+			return sign(t, is.key, is.claims(func(c map[string]any) { delete(c, "exp") }))
+		}},
+		{"alg none", func() string { return signingInput(t, "none", "k1", is.claims(nil)) + "." }},
+		{"hs256 keyed with public modulus", func() string {
+			in := signingInput(t, "HS256", "k1", is.claims(nil))
+			mac := hmac.New(sha256.New, is.key.N.Bytes())
+			mac.Write([]byte(in))
+			return in + "." + b64.EncodeToString(mac.Sum(nil))
+		}},
 		{"garbage", func() string { return "not-a-jwt" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,6 +278,77 @@ func TestVerifyIssuerUnavailableBacksOff(t *testing.T) {
 	}
 	if n := is.discovery.Load(); n != 2 {
 		t.Errorf("discovery requests = %d, want 2", n)
+	}
+}
+
+func TestVerifyKeysUnavailable(t *testing.T) {
+	is := newIssuer(t)
+	is.keysDown.Store(true)
+	v := newVerifier(t, is)
+	now := time.Now()
+	v.now = func() time.Time { return now }
+	raw := sign(t, is.key, is.claims(nil))
+
+	for range 2 {
+		if _, err := v.Verify(context.Background(), raw); !errors.Is(err, ErrIssuerUnavailable) {
+			t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+		}
+	}
+	if n := is.keysHits.Load(); n != 1 {
+		t.Errorf("jwks requests = %d, want 1 within the interval", n)
+	}
+
+	is.keysDown.Store(false)
+	now = now.Add(DefaultBackoff)
+	if _, err := v.Verify(context.Background(), raw); err != nil {
+		t.Fatalf("Verify after interval: %v", err)
+	}
+}
+
+func TestVerifyCancelledWhileFetchingKeys(t *testing.T) {
+	is := newIssuer(t)
+	is.keysHang.Store(true)
+	v := newVerifier(t, is)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := v.Verify(ctx, sign(t, is.key, is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+	}
+}
+
+func TestVerifyJWKSRefreshInterval(t *testing.T) {
+	is := newIssuer(t)
+	v := newVerifier(t, is)
+	now := time.Now()
+	v.now = func() time.Time { return now }
+	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); err != nil {
+		t.Fatal(err)
+	}
+
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := v.Verify(context.Background(), sign(t, other, is.claims(nil))); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("Verify err = %v, want ErrInvalidToken", err)
+		}
+	}
+	is.rotated.Store(other)
+	rotated := signKid(t, other, "k2", is.claims(nil))
+	if _, err := v.Verify(context.Background(), rotated); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("Verify err = %v, want ErrInvalidToken within the interval", err)
+	}
+	if n := is.keysHits.Load(); n != 1 {
+		t.Errorf("jwks requests = %d, want 1 within the interval", n)
+	}
+
+	now = now.Add(DefaultBackoff)
+	if _, err := v.Verify(context.Background(), rotated); err != nil {
+		t.Fatalf("Verify rotated key after interval: %v", err)
+	}
+	if n := is.keysHits.Load(); n != 2 {
+		t.Errorf("jwks requests = %d, want 2", n)
 	}
 }
 
