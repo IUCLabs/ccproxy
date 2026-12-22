@@ -62,12 +62,16 @@ type Options struct {
 	// MaxEntries bounds the cache; past it an accepted key evicts a rejected
 	// one, and otherwise new results are not cached.
 	MaxEntries int
+	// Used, if set, is called with the key id and time of every accepted
+	// request, cached or not. It runs on the request path, so it must not block.
+	Used func(id string, at time.Time)
 	// Now replaces time.Now in tests.
 	Now func() time.Time
 }
 
 type entry struct {
 	valid     bool
+	id        string
 	principal proxy.Principal
 	keyExpiry time.Time
 	fetched   time.Time
@@ -127,11 +131,11 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 	now := a.opts.Now()
 	cached, ok, failedAt := a.get(hash)
 	if ok && (a.fresh(cached, now) || (cached.valid && !now.Before(cached.keyExpiry))) {
-		return cached.result(now)
+		return a.accept(cached, now)
 	}
 	stale := ok && cached.valid && now.Before(cached.fetched.Add(a.opts.PositiveTTL+a.opts.StaleGrace))
 	if stale && !failedAt.IsZero() && now.Before(failedAt.Add(a.opts.NegativeTTL)) {
-		return cached.result(now)
+		return a.accept(cached, now)
 	}
 	v, err, _ := a.flight.Do(string(hash[:]), func() (any, error) {
 		// shared by every waiter, so one caller's cancellation must not fail the rest
@@ -145,13 +149,13 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 		if a.stale.Swap(false) {
 			a.log.Info("key lookups recovered")
 		}
-		return v.(entry).result(a.opts.Now())
+		return a.accept(v.(entry), a.opts.Now())
 	}
 	if stale {
 		if !a.stale.Swap(true) {
 			a.log.Warn("key lookup failed; serving cached keys", "err", err, "stale_grace", a.opts.StaleGrace)
 		}
-		return cached.result(now)
+		return a.accept(cached, now)
 	}
 	return proxy.Principal{}, err
 }
@@ -174,7 +178,7 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 	if err != nil {
 		return entry{}, err
 	}
-	e := entry{valid: true, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
+	e := entry{valid: true, id: k.ID, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
 	for _, name := range role.Subscriptions {
 		sub, err := a.store.GetSubscription(ctx, name)
 		if errors.Is(err, store.ErrNotFound) {
@@ -189,6 +193,15 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 		}
 	}
 	return a.put(hash, e), nil
+}
+
+// accept answers a request from e and reports an accepted key to Used.
+func (a *Authenticator) accept(e entry, now time.Time) (proxy.Principal, error) {
+	p, err := e.result(now)
+	if err == nil && a.opts.Used != nil {
+		a.opts.Used(e.id, now)
+	}
+	return p, err
 }
 
 func (e entry) result(now time.Time) (proxy.Principal, error) {
