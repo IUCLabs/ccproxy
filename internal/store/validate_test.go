@@ -220,6 +220,12 @@ func TestRejectsWithoutQuerying(t *testing.T) {
 	if _, err := s.RevokeKeys(ctx, KeyFilter{}, "x"); !errors.Is(err, ErrInvalid) {
 		t.Errorf("RevokeKeys(empty filter) = %v, want ErrInvalid", err)
 	}
+	if _, err := s.RevokeKeys(ctx, KeyFilter{Active: new(true), Limit: 5}, "x"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("RevokeKeys(only active and limit) = %v, want ErrInvalid", err)
+	}
+	if _, err := s.ListKeys(ctx, KeyFilter{Limit: -1}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("ListKeys(negative limit) = %v, want ErrInvalid", err)
+	}
 	if err := s.TouchKeys(ctx, map[string]time.Time{"bad": time.Now()}); err != nil {
 		t.Errorf("TouchKeys(only bad ids) = %v, want nil", err)
 	}
