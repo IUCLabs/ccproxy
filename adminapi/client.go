@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -40,10 +41,18 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("ccproxy admin API: HTTP %d %s: %s", e.Status, e.Type, e.Message)
 }
 
-// IsNotFound reports whether err is an APIError with status 404.
+// IsNotFound reports whether err is the server's 404 not_found_error.
 func IsNotFound(err error) bool {
 	var e *APIError
-	return errors.As(err, &e) && e.Status == http.StatusNotFound
+	return errors.As(err, &e) && e.Status == http.StatusNotFound && e.Type == "not_found_error"
+}
+
+// segment escapes one path segment, rejecting those that change the route.
+func segment(kind, v string) (string, error) {
+	if v == "" || v == "." || v == ".." {
+		return "", fmt.Errorf("ccproxy admin API: %s must not be empty, \".\" or \"..\"", kind)
+	}
+	return url.PathEscape(v), nil
 }
 
 // KeyFilter selects keys for ListKeys. Zero fields do not filter; a zero
@@ -84,20 +93,32 @@ func (c *Client) ListSubscriptions(ctx context.Context) ([]Subscription, error) 
 // GetSubscription returns the subscription with alias.
 func (c *Client) GetSubscription(ctx context.Context, alias string) (Subscription, error) {
 	var out Subscription
-	err := c.do(ctx, http.MethodGet, "/subscriptions/"+url.PathEscape(alias), nil, nil, &out)
+	seg, err := segment("alias", alias)
+	if err != nil {
+		return out, err
+	}
+	err = c.do(ctx, http.MethodGet, "/subscriptions/"+seg, nil, nil, &out)
 	return out, err
 }
 
 // PutSubscription creates or replaces the subscription with alias.
 func (c *Client) PutSubscription(ctx context.Context, alias string, req PutSubscriptionRequest) (Subscription, error) {
 	var out Subscription
-	err := c.do(ctx, http.MethodPut, "/subscriptions/"+url.PathEscape(alias), nil, req, &out)
+	seg, err := segment("alias", alias)
+	if err != nil {
+		return out, err
+	}
+	err = c.do(ctx, http.MethodPut, "/subscriptions/"+seg, nil, req, &out)
 	return out, err
 }
 
 // DeleteSubscription deletes the subscription with alias.
 func (c *Client) DeleteSubscription(ctx context.Context, alias string) error {
-	return c.do(ctx, http.MethodDelete, "/subscriptions/"+url.PathEscape(alias), nil, nil, nil)
+	seg, err := segment("alias", alias)
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, http.MethodDelete, "/subscriptions/"+seg, nil, nil, nil)
 }
 
 // ListRoles returns every role.
@@ -112,20 +133,32 @@ func (c *Client) ListRoles(ctx context.Context) ([]Role, error) {
 // GetRole returns the role called name.
 func (c *Client) GetRole(ctx context.Context, name string) (Role, error) {
 	var out Role
-	err := c.do(ctx, http.MethodGet, "/roles/"+url.PathEscape(name), nil, nil, &out)
+	seg, err := segment("name", name)
+	if err != nil {
+		return out, err
+	}
+	err = c.do(ctx, http.MethodGet, "/roles/"+seg, nil, nil, &out)
 	return out, err
 }
 
 // PutRole creates or replaces the role called name.
 func (c *Client) PutRole(ctx context.Context, name string, req PutRoleRequest) (Role, error) {
 	var out Role
-	err := c.do(ctx, http.MethodPut, "/roles/"+url.PathEscape(name), nil, req, &out)
+	seg, err := segment("name", name)
+	if err != nil {
+		return out, err
+	}
+	err = c.do(ctx, http.MethodPut, "/roles/"+seg, nil, req, &out)
 	return out, err
 }
 
 // DeleteRole deletes the role called name.
 func (c *Client) DeleteRole(ctx context.Context, name string) error {
-	return c.do(ctx, http.MethodDelete, "/roles/"+url.PathEscape(name), nil, nil, nil)
+	seg, err := segment("name", name)
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, http.MethodDelete, "/roles/"+seg, nil, nil, nil)
 }
 
 // ListKeys returns the keys matching f, newest first.
@@ -139,7 +172,11 @@ func (c *Client) ListKeys(ctx context.Context, f KeyFilter) (KeyList, error) {
 // revoked key succeeds and leaves it unchanged.
 func (c *Client) RevokeKey(ctx context.Context, id string) (Key, error) {
 	var out Key
-	err := c.do(ctx, http.MethodDelete, "/keys/"+url.PathEscape(id), nil, nil, &out)
+	seg, err := segment("id", id)
+	if err != nil {
+		return out, err
+	}
+	err = c.do(ctx, http.MethodDelete, "/keys/"+seg, nil, nil, &out)
 	return out, err
 }
 
@@ -152,8 +189,12 @@ func (c *Client) RevokeKeys(ctx context.Context, req RevokeKeysRequest) (RevokeK
 
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, out any) error {
 	base, err := url.Parse(strings.TrimRight(c.Endpoint, "/"))
-	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
-		return errors.New("ccproxy admin API: endpoint must be an http or https URL")
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" ||
+		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || base.User != nil {
+		return errors.New("ccproxy admin API: endpoint must be an http or https URL without query or fragment")
+	}
+	if base.Scheme == "http" && !loopback(base.Hostname()) {
+		return errors.New("ccproxy admin API: endpoint must use https unless it is a loopback host")
 	}
 	u := base.String() + "/ccproxy/v1" + path
 	if len(q) > 0 {
@@ -184,7 +225,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	if err != nil {
 		return fmt.Errorf("ccproxy admin API: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("ccproxy admin API: read response: %w", err)
@@ -202,6 +243,14 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 		return fmt.Errorf("ccproxy admin API: decode response: %w", err)
 	}
 	return nil
+}
+
+func loopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func apiError(status int, raw []byte) *APIError {

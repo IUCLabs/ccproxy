@@ -177,6 +177,7 @@ func (s *Store) DeleteRole(_ context.Context, name string) error {
 		return store.ErrNotFound
 	}
 	delete(s.roles, name)
+	s.keys = slices.DeleteFunc(s.keys, func(k store.Key) bool { return k.Role == name })
 	return nil
 }
 

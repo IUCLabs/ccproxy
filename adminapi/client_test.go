@@ -87,7 +87,7 @@ func TestSubscriptionRoundTrip(t *testing.T) {
 }
 
 func TestRoleRoundTrip(t *testing.T) {
-	c, _, _ := newClient(t)
+	c, st, _ := newClient(t)
 	ctx := t.Context()
 	if _, err := c.PutSubscription(ctx, "team-a", adminapi.PutSubscriptionRequest{Name: "user@example.com"}); err != nil {
 		t.Fatal(err)
@@ -123,11 +123,15 @@ func TestRoleRoundTrip(t *testing.T) {
 		t.Fatalf("delete in-use subscription = %#v", err)
 	}
 
+	st.AddKeys(store.Key{ID: keyA, Role: "agents", Subject: "entity-1", IssuedAt: admintest.Now, ExpiresAt: admintest.Now.Add(time.Hour)})
 	if err := c.DeleteRole(ctx, "agents"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.GetRole(ctx, "agents"); !adminapi.IsNotFound(err) {
 		t.Fatalf("get after delete = %v, want not found", err)
+	}
+	if kl, err := c.ListKeys(ctx, adminapi.KeyFilter{Role: "agents"}); err != nil || len(kl.Keys) != 0 {
+		t.Fatalf("keys after role delete = %+v, %v", kl, err)
 	}
 }
 
@@ -217,6 +221,53 @@ func TestPathEscaping(t *testing.T) {
 	}
 }
 
+func TestRouteChangingSegments(t *testing.T) {
+	c, _, rec := newClient(t)
+	ctx := t.Context()
+	for _, v := range []string{"", ".", ".."} {
+		calls := map[string]func() error{
+			"get subscription": func() error { _, err := c.GetSubscription(ctx, v); return err },
+			"put subscription": func() error {
+				_, err := c.PutSubscription(ctx, v, adminapi.PutSubscriptionRequest{Name: "n"})
+				return err
+			},
+			"delete subscription": func() error { return c.DeleteSubscription(ctx, v) },
+			"get role":            func() error { _, err := c.GetRole(ctx, v); return err },
+			"put role":            func() error { _, err := c.PutRole(ctx, v, adminapi.PutRoleRequest{}); return err },
+			"delete role":         func() error { return c.DeleteRole(ctx, v) },
+			"revoke key":          func() error { _, err := c.RevokeKey(ctx, v); return err },
+		}
+		for name, call := range calls {
+			err := call()
+			var apiErr *adminapi.APIError
+			if err == nil || errors.As(err, &apiErr) || adminapi.IsNotFound(err) {
+				t.Errorf("%s %q: err = %#v, want a client-side error", name, v, err)
+			}
+		}
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.reqs) != 0 {
+		t.Fatalf("%d requests sent", len(rec.reqs))
+	}
+}
+
+func TestNotFoundNeedsErrorType(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "<html>404</html>", http.StatusNotFound)
+	}))
+	defer srv.Close()
+	c := &adminapi.Client{Endpoint: srv.URL, Token: token}
+	_, err := c.GetRole(t.Context(), "r")
+	var apiErr *adminapi.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound {
+		t.Fatalf("err = %#v", err)
+	}
+	if adminapi.IsNotFound(err) {
+		t.Fatal("non-JSON 404 reported as not found")
+	}
+}
+
 func TestAPIErrorWithoutErrorBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "<html>bad gateway</html>", http.StatusBadGateway)
@@ -246,8 +297,26 @@ func TestResponseTooLarge(t *testing.T) {
 	}
 }
 
+func TestLoopbackHTTPEndpoint(t *testing.T) {
+	for _, host := range []string{"localhost", "127.0.0.2", "[::1]"} {
+		var sent bool
+		c := &adminapi.Client{Endpoint: "http://" + host + ":1", Token: token, HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { sent = true; return nil, errors.New("stop") }),
+		}}
+		if _, err := c.ListRoles(t.Context()); err == nil || strings.Contains(err.Error(), "endpoint") || !sent {
+			t.Errorf("host %s: sent = %v err = %v", host, sent, err)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestBadEndpoint(t *testing.T) {
-	for _, ep := range []string{"", "ccproxy.example.com", "ftp://ccproxy.example.com", "http://"} {
+	for _, ep := range []string{"", "ccproxy.example.com", "ftp://ccproxy.example.com", "http://", "https://",
+		"https://ccproxy.example.com?x=1", "https://ccproxy.example.com/?", "https://ccproxy.example.com#frag",
+		"https://u:p@ccproxy.example.com", "http://ccproxy.example.com", "http://10.0.0.1:8080", "http://[::ffff:10.0.0.1]"} {
 		c := &adminapi.Client{Endpoint: ep, Token: token}
 		if _, err := c.ListRoles(t.Context()); err == nil || !strings.Contains(err.Error(), "endpoint") {
 			t.Errorf("endpoint %q: err = %v", ep, err)

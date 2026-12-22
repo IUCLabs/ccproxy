@@ -173,6 +173,8 @@ func TestAdminSubscriptionFile(t *testing.T) {
 		{"flag with file", []string{"subscription", "put", "x", "-f", p, "--name", "user@example.com"}, "cannot be combined with --name"},
 		{"unknown field", []string{"subscription", "put", "x", "-f", writeFile(t, `{"nam":"user@example.com"}`)}, "unknown field"},
 		{"two objects", []string{"subscription", "put", "x", "-f", writeFile(t, `{"name":"a"} {"name":"b"}`)}, "one JSON object"},
+		{"trailing bracket", []string{"subscription", "put", "x", "-f", writeFile(t, `{"name":"a"}]`)}, "one JSON object"},
+		{"trailing brace", []string{"subscription", "put", "x", "-f", writeFile(t, `{"name":"a"}}`)}, "one JSON object"},
 		{"missing name", []string{"subscription", "put", "x"}, "--name or -f is required"},
 		{"bad time", []string{"subscription", "put", "x", "--name", "user@example.com", "--token-expires-at", "tomorrow"}, "RFC 3339"},
 	} {
@@ -182,6 +184,27 @@ func TestAdminSubscriptionFile(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+	if e.count() != n {
+		t.Fatal("a rejected command reached the server")
+	}
+}
+
+func TestAdminFileErrorsHideContent(t *testing.T) {
+	e := newAdminEnv(t)
+	n := e.count()
+	for _, body := range []string{
+		`{"name":"x","token_expires_at":"user@example.com"}`,
+		`{"user@example.com":1}`,
+		`{"name":"user@example.com","enabled":"user@example.com"}`,
+		`{"name":"user@example.com"`,
+		`{"name":"x"} user@example.com`,
+		`user@example.com`,
+	} {
+		_, err := runAdmin(t, "", "subscription", "put", "x", "-f", writeFile(t, body))
+		if err == nil || strings.Contains(err.Error(), "user@example.com") || strings.Contains(err.Error(), "example") {
+			t.Errorf("%s: err = %v", body, err)
+		}
 	}
 	if e.count() != n {
 		t.Fatal("a rejected command reached the server")

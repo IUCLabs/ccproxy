@@ -86,7 +86,7 @@ func readLimited(cmd *cobra.Command, path string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		r = f
 	}
 	raw, err := io.ReadAll(io.LimitReader(r, maxAdminFile+1))
@@ -112,12 +112,26 @@ func (o *adminOpts) readRequest(cmd *cobra.Command, path string, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("-f: %w", err)
+		return decodeError(err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("-f: file must hold one JSON object")
 	}
 	return nil
+}
+
+// decodeError names a field at most, mirroring the server's decode.
+func decodeError(err error) error {
+	if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && te.Field != "" {
+		return fmt.Errorf("-f: field %q has the wrong type", te.Field)
+	}
+	if _, ok := errors.AsType[*time.ParseError](err); ok || strings.HasPrefix(err.Error(), "Time.UnmarshalJSON:") {
+		return errors.New("-f: token_expires_at must be an RFC 3339 timestamp string")
+	}
+	if strings.HasPrefix(err.Error(), "json: unknown field ") {
+		return errors.New("-f: unknown field")
+	}
+	return errors.New("-f: file must hold one JSON object")
 }
 
 // noneChanged errors if -f is combined with any of the named flags.
@@ -139,7 +153,19 @@ func wholeSeconds(flag string, d time.Duration) (*int64, error) {
 	return &s, nil
 }
 
-func (o *adminOpts) emit(cmd *cobra.Command, v any, table func(w io.Writer)) error {
+// rows writes table lines and keeps the first write error.
+type rows struct {
+	w   io.Writer
+	err error
+}
+
+func (r *rows) line(format string, args ...any) {
+	if r.err == nil {
+		_, r.err = fmt.Fprintf(r.w, format+"\n", args...)
+	}
+}
+
+func (o *adminOpts) emit(cmd *cobra.Command, v any, table func(r *rows)) error {
 	out := cmd.OutOrStdout()
 	if o.output == "json" {
 		enc := json.NewEncoder(out)
@@ -147,14 +173,20 @@ func (o *adminOpts) emit(cmd *cobra.Command, v any, table func(w io.Writer)) err
 		return enc.Encode(v)
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	table(tw)
+	r := &rows{w: tw}
+	table(r)
+	if r.err != nil {
+		return r.err
+	}
 	return tw.Flush()
 }
 
-func (o *adminOpts) done(cmd *cobra.Command, format string, args ...any) {
-	if o.output == "table" {
-		fmt.Fprintf(cmd.OutOrStdout(), format+"\n", args...)
+func (o *adminOpts) done(cmd *cobra.Command, format string, args ...any) error {
+	if o.output != "table" {
+		return nil
 	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), format+"\n", args...)
+	return err
 }
 
 func fmtTime(t *time.Time) string {
@@ -177,11 +209,11 @@ func fmtSeconds(s int64) string {
 
 func newAdminSubscriptionCmd(o *adminOpts) *cobra.Command {
 	cmd := &cobra.Command{Use: "subscription", Aliases: []string{"subscriptions", "sub"}, Short: "Manage subscriptions.", Args: cobra.NoArgs}
-	table := func(subs ...adminapi.Subscription) func(io.Writer) {
-		return func(w io.Writer) {
-			fmt.Fprintln(w, "ALIAS\tNAME\tENABLED\tTOKEN EXPIRES\tUPDATED")
+	table := func(subs ...adminapi.Subscription) func(*rows) {
+		return func(w *rows) {
+			w.line("ALIAS\tNAME\tENABLED\tTOKEN EXPIRES\tUPDATED")
 			for _, s := range subs {
-				fmt.Fprintf(w, "%s\t%s\t%t\t%s\t%s\n", s.Alias, s.Name, s.Enabled, fmtTime(s.TokenExpiresAt), fmtTime(&s.UpdatedAt))
+				w.line("%s\t%s\t%t\t%s\t%s", s.Alias, s.Name, s.Enabled, fmtTime(s.TokenExpiresAt), fmtTime(&s.UpdatedAt))
 			}
 		}
 	}
@@ -278,8 +310,7 @@ func newAdminSubscriptionCmd(o *adminOpts) *cobra.Command {
 			if err := c.DeleteSubscription(cmd.Context(), args[0]); err != nil {
 				return err
 			}
-			o.done(cmd, "deleted subscription %s", args[0])
-			return nil
+			return o.done(cmd, "deleted subscription %s", args[0])
 		},
 	}
 	cmd.AddCommand(list, get, put, del)
@@ -288,11 +319,11 @@ func newAdminSubscriptionCmd(o *adminOpts) *cobra.Command {
 
 func newAdminRoleCmd(o *adminOpts) *cobra.Command {
 	cmd := &cobra.Command{Use: "role", Aliases: []string{"roles"}, Short: "Manage roles.", Args: cobra.NoArgs}
-	table := func(roles ...adminapi.Role) func(io.Writer) {
-		return func(w io.Writer) {
-			fmt.Fprintln(w, "NAME\tSUBSCRIPTIONS\tTTL\tMAX TTL\tMAX KEYS\tSERVICE ACCOUNTS\tGROUPS\tENTITIES")
+	table := func(roles ...adminapi.Role) func(*rows) {
+		return func(w *rows) {
+			w.line("NAME\tSUBSCRIPTIONS\tTTL\tMAX TTL\tMAX KEYS\tSERVICE ACCOUNTS\tGROUPS\tENTITIES")
 			for _, r := range roles {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n", r.Name, fmtList(r.Subscriptions),
+				w.line("%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s", r.Name, fmtList(r.Subscriptions),
 					fmtSeconds(r.TTLSeconds), fmtSeconds(r.MaxTTLSeconds), r.MaxKeysPerClient,
 					fmtList(r.BoundServiceAccounts), fmtList(r.BoundGroups), fmtList(r.BoundEntities))
 			}
@@ -396,8 +427,7 @@ func newAdminRoleCmd(o *adminOpts) *cobra.Command {
 			if err := c.DeleteRole(cmd.Context(), args[0]); err != nil {
 				return err
 			}
-			o.done(cmd, "deleted role %s", args[0])
-			return nil
+			return o.done(cmd, "deleted role %s", args[0])
 		},
 	}
 	cmd.AddCommand(list, get, put, del)
@@ -418,16 +448,16 @@ func keyStatus(k adminapi.Key, now time.Time) string {
 
 func newAdminKeyCmd(o *adminOpts) *cobra.Command {
 	cmd := &cobra.Command{Use: "key", Aliases: []string{"keys"}, Short: "List and revoke issued keys.", Args: cobra.NoArgs}
-	table := func(keys ...adminapi.Key) func(io.Writer) {
+	table := func(keys ...adminapi.Key) func(*rows) {
 		now := time.Now()
-		return func(w io.Writer) {
-			fmt.Fprintln(w, "ID\tROLE\tSUBJECT\tCLIENT\tISSUED\tEXPIRES\tSTATUS\tLAST USED")
+		return func(w *rows) {
+			w.line("ID\tROLE\tSUBJECT\tCLIENT\tISSUED\tEXPIRES\tSTATUS\tLAST USED")
 			for _, k := range keys {
 				client := k.ClientName
 				if client == "" {
 					client = "-"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k.ID, k.Role, k.Subject, client,
+				w.line("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s", k.ID, k.Role, k.Subject, client,
 					fmtTime(&k.IssuedAt), fmtTime(&k.ExpiresAt), keyStatus(k, now), fmtTime(k.LastUsedAt))
 			}
 		}
@@ -461,9 +491,9 @@ func newAdminKeyCmd(o *adminOpts) *cobra.Command {
 				return err
 			}
 			if kl.Truncated && o.output == "table" {
-				fmt.Fprintln(cmd.ErrOrStderr(), "more keys matched than "+limitText(limit)+"; raise --limit or narrow the filter")
+				_, err = fmt.Fprintln(cmd.ErrOrStderr(), "more keys matched than "+limitText(limit)+"; raise --limit or narrow the filter")
 			}
-			return nil
+			return err
 		},
 	}
 	list.Flags().StringVar(&role, "role", "", "only keys of this role")
@@ -503,7 +533,7 @@ func newAdminKeyCmd(o *adminOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return o.emit(cmd, res, func(w io.Writer) { fmt.Fprintf(w, "revoked %d key(s)\n", res.Revoked) })
+			return o.emit(cmd, res, func(w *rows) { w.line("revoked %d key(s)", res.Revoked) })
 		},
 	}
 	revokeAll.Flags().StringVar(&allRole, "role", "", "revoke keys of this role")
