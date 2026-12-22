@@ -362,6 +362,11 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 		badRequest(w, "field "+quote(te.Field)+" has the wrong type")
 		return false
 	}
+	// token_expires_at is the only time field in a request body.
+	if _, ok := errors.AsType[*time.ParseError](err); ok || strings.HasPrefix(err.Error(), "Time.UnmarshalJSON:") {
+		badRequest(w, "token_expires_at must be an RFC 3339 timestamp string")
+		return false
+	}
 	if field, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
 		badRequest(w, "unknown field "+field)
 		return false

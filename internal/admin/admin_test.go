@@ -438,20 +438,25 @@ func TestRolePutFullReplaceAndEmptyArrays(t *testing.T) {
 func TestRolePutValidation(t *testing.T) {
 	e := newEnv(t)
 	for _, tc := range []struct {
-		name, path, body string
+		name, path, body, want string
 	}{
-		{"missing ttl", "/ccproxy/v1/roles/agents", `{"max_ttl_seconds":60}`},
-		{"missing max ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60}`},
-		{"zero ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":0,"max_ttl_seconds":60}`},
-		{"overflow ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":9223372036854775807,"max_ttl_seconds":9223372036854775807}`},
-		{"max below ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60,"max_ttl_seconds":30}`},
-		{"name mismatch", "/ccproxy/v1/roles/agents", `{"name":"others","ttl_seconds":60,"max_ttl_seconds":60}`},
-		{"unknown subscription", "/ccproxy/v1/roles/agents", `{"subscriptions":["nope"],"ttl_seconds":60,"max_ttl_seconds":60}`},
-		{"bad path name", "/ccproxy/v1/roles/Agents", `{"ttl_seconds":60,"max_ttl_seconds":60}`},
-		{"string ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":"1h","max_ttl_seconds":60}`},
+		{"missing ttl", "/ccproxy/v1/roles/agents", `{"max_ttl_seconds":60}`, "ttl_seconds"},
+		{"missing max ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60}`, "max_ttl_seconds"},
+		{"zero ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":0,"max_ttl_seconds":60}`, "ttl_seconds"},
+		{"overflow ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":9223372036854775807,"max_ttl_seconds":9223372036854775807}`, "ttl_seconds"},
+		{"max below ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60,"max_ttl_seconds":30}`, "max_ttl_seconds must be whole seconds and at least ttl_seconds"},
+		{"name mismatch", "/ccproxy/v1/roles/agents", `{"name":"others","ttl_seconds":60,"max_ttl_seconds":60}`, ""},
+		{"unknown subscription", "/ccproxy/v1/roles/agents", `{"subscriptions":["nope"],"ttl_seconds":60,"max_ttl_seconds":60}`, ""},
+		{"bad path name", "/ccproxy/v1/roles/Agents", `{"ttl_seconds":60,"max_ttl_seconds":60}`, ""},
+		{"string ttl", "/ccproxy/v1/roles/agents", `{"ttl_seconds":"1h","max_ttl_seconds":60}`, "ttl_seconds"},
+		{"negative cap", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60,"max_ttl_seconds":60,"max_keys_per_client":-1}`, "max_keys_per_client"},
+		{"cap above int32", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60,"max_ttl_seconds":60,"max_keys_per_client":2147483648}`, "max_keys_per_client"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expectError(t, e.do("PUT", tc.path, tc.body), 400, "invalid_request_error")
+			got := expectError(t, e.do("PUT", tc.path, tc.body), 400, "invalid_request_error")
+			if !strings.Contains(got.Error.Message, tc.want) {
+				t.Fatalf("message %q, want it to mention %q", got.Error.Message, tc.want)
+			}
 		})
 	}
 	if len(e.store.roles) != 0 {
@@ -474,6 +479,15 @@ func TestSubscriptionPutValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expectError(t, e.do("PUT", tc.path, tc.body), 400, "invalid_request_error")
+		})
+	}
+	for _, v := range []string{`"tomorrow"`, `5`, `"2026-13-01T00:00:00Z"`} {
+		t.Run("token_expires_at "+v, func(t *testing.T) {
+			got := expectError(t, e.do("PUT", "/ccproxy/v1/subscriptions/team-a", `{"name":"`+subName+`","token_expires_at":`+v+`}`), 400, "invalid_request_error")
+			msg := got.Error.Message
+			if !strings.Contains(msg, "token_expires_at") || strings.Contains(msg, strings.Trim(v, `"`)) {
+				t.Fatalf("message %q, want token_expires_at named without the value", msg)
+			}
 		})
 	}
 	if len(e.store.subs) != 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 )
 
@@ -49,13 +50,13 @@ func (r Role) Validate() error {
 		return err
 	}
 	if r.TTL < time.Second || r.TTL%time.Second != 0 {
-		return invalidf("ttl must be a positive whole number of seconds")
+		return invalidf("ttl_seconds must be a positive whole number of seconds")
 	}
 	if r.MaxTTL < r.TTL || r.MaxTTL%time.Second != 0 {
-		return invalidf("max_ttl must be whole seconds and at least ttl")
+		return invalidf("max_ttl_seconds must be whole seconds and at least ttl_seconds")
 	}
-	if r.MaxKeysPerClient < 0 {
-		return invalidf("max_keys_per_client must not be negative")
+	if r.MaxKeysPerClient < 0 || r.MaxKeysPerClient > math.MaxInt32 {
+		return invalidf("max_keys_per_client must be between 0 and %d", math.MaxInt32)
 	}
 	seen := map[string]bool{}
 	for _, alias := range r.Subscriptions {

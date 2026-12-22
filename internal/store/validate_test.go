@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,8 @@ func TestRoleValidate(t *testing.T) {
 		{"max below ttl", func(r *Role) { r.MaxTTL = time.Hour }, false},
 		{"fractional max", func(r *Role) { r.MaxTTL += time.Millisecond }, false},
 		{"negative cap", func(r *Role) { r.MaxKeysPerClient = -1 }, false},
+		{"cap at int32 max", func(r *Role) { r.MaxKeysPerClient = math.MaxInt32 }, true},
+		{"cap above int32", func(r *Role) { r.MaxKeysPerClient = math.MaxInt32 + 1 }, false},
 		{"bad subscription", func(r *Role) { r.Subscriptions = []string{""} }, false},
 		{"email-shaped subscription", func(r *Role) { r.Subscriptions = []string{testName} }, false},
 		{"upper-case subscription", func(r *Role) { r.Subscriptions = []string{"Max-a"} }, false},
