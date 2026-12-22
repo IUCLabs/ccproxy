@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -398,6 +399,91 @@ func TestVerifyJWKSRedirect(t *testing.T) {
 	}
 	if n := is.keysHits.Load(); n != 1 {
 		t.Errorf("jwks requests = %d, want 1", n)
+	}
+}
+
+type fakeKeySet struct {
+	calls int
+	first func()
+}
+
+func (f *fakeKeySet) VerifySignature(context.Context, string) ([]byte, error) {
+	f.calls++
+	if f.calls == 1 {
+		f.first()
+		return nil, errors.New("failed to verify id token signature")
+	}
+	return []byte("ok"), nil
+}
+
+func TestKeySetRetriesWhenCacheMayHaveChanged(t *testing.T) {
+	raw := signingInput(t, "RS256", "k2", nil) + ".sig"
+	for _, tc := range []struct {
+		name      string
+		kids      map[string]bool
+		fetch     bool
+		wantCalls int
+	}{
+		{"fetch landed mid-verify", map[string]bool{"k1": true}, true, 2},
+		{"kid in last good set", map[string]bool{"k2": true}, false, 2},
+		{"kid unknown and no fetch", map[string]bool{"k1": true}, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &jwksTransport{kids: tc.kids}
+			fk := &fakeKeySet{first: func() {
+				if tc.fetch {
+					tr.fetches++
+				}
+			}}
+			_, err := keySet{fk, tr}.VerifySignature(context.Background(), raw)
+			if fk.calls != tc.wantCalls {
+				t.Errorf("calls = %d, want %d", fk.calls, tc.wantCalls)
+			}
+			if (err == nil) != (tc.wantCalls == 2) {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+}
+
+func TestVerifyConcurrentRotation(t *testing.T) {
+	is := newIssuer(t)
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := newVerifier(t, is)
+	base := time.Now()
+	var off atomic.Int64
+	v.now = func() time.Time { return base.Add(time.Duration(off.Load())) }
+	claims := is.claims(func(c map[string]any) { c["exp"] = base.Add(1000 * time.Hour).Unix() })
+	toks := []string{signKid(t, is.key, "k1", claims), signKid(t, other, "k2", claims)}
+
+	rounds, workers := 1000, 32
+	if testing.Short() {
+		rounds, workers = 100, 16
+	}
+	var rejected atomic.Int32
+	for r := range rounds {
+		i := r % 2
+		if i == 1 {
+			is.rotated.Store(other)
+		} else {
+			is.rotated.Store(nil)
+		}
+		off.Add(int64(DefaultBackoff))
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				if _, err := v.Verify(context.Background(), toks[i]); err != nil {
+					rejected.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	if n := rejected.Load(); n > 0 {
+		t.Errorf("%d valid tokens rejected across key rotations", n)
 	}
 }
 

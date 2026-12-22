@@ -172,8 +172,6 @@ func (v *Verifier) discover() (*oidc.IDTokenVerifier, error) {
 	jwksClient := *v.client
 	transport := &jwksTransport{base: v.client.Transport, interval: v.backoff, now: v.now}
 	jwksClient.Transport = transport
-	// Each hop would count as a fetch against the interval, so redirects fail the fetch.
-	jwksClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	keys := keySet{oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), &jwksClient), meta.JWKSURL), transport}
 	algs := slices.DeleteFunc(meta.Algs, func(a string) bool { return !signingAlgs[a] })
 	iv := oidc.NewVerifier(v.issuer, keys, &oidc.Config{ClientID: v.audience, Now: v.now, SupportedSigningAlgs: algs})
@@ -212,6 +210,15 @@ func (t *jwksTransport) generation() uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.fetches
+}
+
+// stale reports whether go-oidc's key cache may have changed since generation
+// since: a fetch completed, or the last good set has kid and so the fetch that
+// brought it may have finished before the cache was read.
+func (t *jwksTransport) stale(since uint64, kid string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.fetches != since || (t.kids != nil && (kid == "" || t.kids[kid]))
 }
 
 // unavailable reports whether a verify failure that began at generation since
@@ -324,6 +331,10 @@ type keySet struct {
 func (k keySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
 	since := k.transport.generation()
 	payload, err := k.KeySet.VerifySignature(ctx, jwt)
+	if err != nil && ctx.Err() == nil && k.transport.stale(since, jwtKid(jwt)) {
+		// Another caller's fetch may have landed between our cache read and our throttled fetch.
+		payload, err = k.KeySet.VerifySignature(ctx, jwt)
+	}
 	if err == nil {
 		return payload, nil
 	}
