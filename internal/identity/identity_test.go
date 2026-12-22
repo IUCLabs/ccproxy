@@ -458,3 +458,55 @@ func TestAllowed(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyJWKSTimeout(t *testing.T) {
+	is := newIssuer(t)
+	is.keysHang.Store(true)
+	v, err := New(is.srv.URL, "ccproxy", Options{HTTPClient: is.srv.Client(), Timeout: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+	}
+}
+
+func TestVerifyUndecodableJWKSKey(t *testing.T) {
+	is := newIssuer(t)
+	body := `{"keys":[{"kty":"RSA","kid":"a"}]}`
+	is.keysBody.Store(&body)
+	v := newVerifier(t, is)
+	now := time.Now()
+	v.now = func() time.Time { return now }
+	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify err = %v, want ErrIssuerUnavailable", err)
+	}
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(context.Background(), signKid(t, other, "a", is.claims(nil))); !errors.Is(err, ErrIssuerUnavailable) {
+		t.Fatalf("Verify rotated kid err = %v, want ErrIssuerUnavailable within the interval", err)
+	}
+	is.keysBody.Store(nil)
+	now = now.Add(DefaultBackoff)
+	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); err != nil {
+		t.Fatalf("Verify after interval: %v", err)
+	}
+}
+
+func TestVerifySkipsUnsupportedJWKSKeys(t *testing.T) {
+	is := newIssuer(t)
+	body, _ := json.Marshal(map[string]any{"keys": []map[string]string{
+		{"kty": "EC", "alg": "ES256K", "kid": "x1", "crv": "secp256k1", "x": "AA", "y": "AA"},
+		{"kty": "OKP", "kid": "x2", "crv": "X448", "x": "AA"},
+		{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1",
+			"n": b64.EncodeToString(is.key.N.Bytes()), "e": b64.EncodeToString(big.NewInt(int64(is.key.E)).Bytes())},
+	}})
+	s := string(body)
+	is.keysBody.Store(&s)
+	v := newVerifier(t, is)
+	if _, err := v.Verify(context.Background(), sign(t, is.key, is.claims(nil))); err != nil {
+		t.Fatal(err)
+	}
+}
