@@ -169,6 +169,28 @@ never logged:
 
 Errors use the same JSON shape as the proxied API's.
 
+### Admin CLI
+
+`ccproxy admin` manages subscriptions, roles and keys through the admin API.
+The endpoint comes from `--endpoint` or `CCPROXY_ENDPOINT`; the Vault identity
+token from `CCPROXY_TOKEN` or `--token-file` (`-` reads stdin). There is no
+`--token` flag, so the token stays out of the process list. Output is a table,
+or JSON with `-o json`.
+
+```bash
+export CCPROXY_ENDPOINT=https://ccproxy.example.com
+vault read -field=token identity/oidc/token/ccproxy-admin | ccproxy admin --token-file - role list
+ccproxy admin subscription put team-a -f sub.json   # {"name": "user@example.com"}
+ccproxy admin role put agents --subscriptions team-a --ttl 24h --max-ttl 720h --bound-groups admins
+ccproxy admin key list --role agents --active
+ccproxy admin key revoke-all --subject <entity-id>
+```
+
+Subscription names may be emails: `subscription put -f file.json` keeps the
+name off argv and out of shell history, where `--name` would not. Role TTLs
+take Go durations in whole seconds. `key revoke-all` refuses to run without
+`--role` or `--subject`.
+
 ### Vault
 
 ccproxy logs in with its service-account JWT and logs in again at two thirds of
