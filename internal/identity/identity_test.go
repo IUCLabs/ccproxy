@@ -619,3 +619,27 @@ func TestVerifySkipsUnsupportedJWKSKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBearer(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   string
+		ok     bool
+	}{
+		{"Bearer abc.def.ghi", "abc.def.ghi", true},
+		{"bearer abc", "abc", true},
+		{"BEARER  abc ", "abc", true},
+		{"", "", false},
+		{"Bearer", "", false},
+		{"Bearer ", "", false},
+		{"Bearer    ", "", false},
+		{"Basic dXNlcjpwYXNz", "", false},
+		{"Bearerabc", "", false},
+		{"abc", "", false},
+	} {
+		got, ok := Bearer(tc.header)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Errorf("Bearer(%q) = %q, %v; want %q, %v", tc.header, got, ok, tc.want, tc.ok)
+		}
+	}
+}

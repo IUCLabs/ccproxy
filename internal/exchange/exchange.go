@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/IUCLabs/ccproxy/internal/identity"
@@ -77,7 +76,7 @@ type Response struct {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	raw, ok := bearer(r.Header.Get("Authorization"))
+	raw, ok := identity.Bearer(r.Header.Get("Authorization"))
 	if !ok {
 		proxy.WriteError(w, http.StatusUnauthorized, "authentication_error", "missing identity token")
 		return
@@ -155,12 +154,6 @@ func (h *Handler) forbidden(w http.ResponseWriter) {
 func (h *Handler) storeFailed(w http.ResponseWriter, err error) {
 	h.log.Warn("key exchange failed", "reason", "store", "err", err)
 	proxy.WriteError(w, http.StatusServiceUnavailable, "api_error", "key store unavailable")
-}
-
-func bearer(v string) (string, bool) {
-	scheme, tok, ok := strings.Cut(v, " ")
-	tok = strings.TrimSpace(tok)
-	return tok, ok && strings.EqualFold(scheme, "Bearer") && tok != ""
 }
 
 // readRequest decodes the body and parses its ttl; a non-zero status reports

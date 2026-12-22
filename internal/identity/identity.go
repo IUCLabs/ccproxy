@@ -384,6 +384,13 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (Identity, error) {
 	return Identity{Subject: tok.Subject, Namespace: c.K8s.NS, ServiceAccount: c.K8s.SA, Groups: c.Groups}, nil
 }
 
+// Bearer returns the token of an "Authorization: Bearer <token>" header value.
+func Bearer(header string) (string, bool) {
+	scheme, tok, ok := strings.Cut(header, " ")
+	tok = strings.TrimSpace(tok)
+	return tok, ok && strings.EqualFold(scheme, "Bearer") && tok != ""
+}
+
 // Allowed reports whether id may use role: its "<ns>/<sa>" is in
 // BoundServiceAccounts, one of its groups is in BoundGroups, or its subject
 // is in BoundEntities. A role with no bindings admits nobody.
