@@ -323,3 +323,55 @@ func TestBadEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownRouteIsNotNotFound(t *testing.T) {
+	c, _, _ := newClient(t)
+	c.Endpoint += "wrong-prefix"
+	_, err := c.ListRoles(t.Context())
+	var apiErr *adminapi.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusNotFound || apiErr.Type != "route_not_found_error" {
+		t.Fatalf("err = %#v", err)
+	}
+	if adminapi.IsNotFound(err) {
+		t.Fatal("unknown route reported as not found")
+	}
+	c, _, _ = newClient(t)
+	if _, err := c.GetRole(t.Context(), "missing"); !adminapi.IsNotFound(err) {
+		t.Fatalf("missing role: err = %v, want not found", err)
+	}
+}
+
+func TestRedirectsNotFollowed(t *testing.T) {
+	var hits int
+	var mu sync.Mutex
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"roles":[]}`))
+	}))
+	defer target.Close()
+	for _, loc := range []string{target.URL + "/ccproxy/v1/roles", "/elsewhere"} {
+		hits = 0
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits++
+			mu.Unlock()
+			http.Redirect(w, r, loc, http.StatusTemporaryRedirect)
+		}))
+		hc := srv.Client()
+		c := &adminapi.Client{Endpoint: srv.URL, Token: token, HTTPClient: hc}
+		_, err := c.ListRoles(t.Context())
+		srv.Close()
+		var apiErr *adminapi.APIError
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTemporaryRedirect {
+			t.Fatalf("%s: err = %#v", loc, err)
+		}
+		if hits != 1 {
+			t.Fatalf("%s: %d requests reached servers, want 1", loc, hits)
+		}
+		if hc.CheckRedirect != nil {
+			t.Fatalf("%s: caller's CheckRedirect was changed", loc)
+		}
+	}
+}

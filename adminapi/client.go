@@ -18,8 +18,10 @@ import (
 const MaxResponseBytes = 8 << 20
 
 // Client calls the admin API. Endpoint is the server's base URL, such as
-// https://ccproxy.example.com; Token is a Vault identity token for the admin
-// audience. A nil HTTPClient means http.DefaultClient.
+// https://ccproxy.example.com: it must use https, or http only to a loopback
+// host, and carry no query, fragment or userinfo. Token is a Vault identity
+// token for the admin audience. A nil HTTPClient means http.DefaultClient.
+// Redirects are not followed: a 3xx response is returned as an *APIError.
 type Client struct {
 	Endpoint   string
 	Token      string
@@ -190,8 +192,11 @@ func (c *Client) RevokeKeys(ctx context.Context, req RevokeKeysRequest) (RevokeK
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, out any) error {
 	base, err := url.Parse(strings.TrimRight(c.Endpoint, "/"))
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" ||
-		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || base.User != nil {
+		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return errors.New("ccproxy admin API: endpoint must be an http or https URL without query or fragment")
+	}
+	if base.User != nil {
+		return errors.New("ccproxy admin API: endpoint must not contain userinfo")
 	}
 	if base.Scheme == "http" && !loopback(base.Hostname()) {
 		return errors.New("ccproxy admin API: endpoint must use https unless it is a loopback host")
@@ -217,10 +222,11 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	hc := c.HTTPClient
-	if hc == nil {
-		hc = http.DefaultClient
+	var hc http.Client
+	if c.HTTPClient != nil {
+		hc = *c.HTTPClient
 	}
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("ccproxy admin API: %w", err)

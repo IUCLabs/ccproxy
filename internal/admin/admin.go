@@ -110,7 +110,7 @@ func New(v Verifier, s Store, log *slog.Logger, opts Options) http.Handler {
 		http.MethodPost: h.revokeKeys,
 	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		proxy.WriteError(w, http.StatusNotFound, "not_found_error", "not found")
+		proxy.WriteError(w, http.StatusNotFound, "route_not_found_error", "no such admin route")
 	})
 	return h.authenticate(mux)
 }
