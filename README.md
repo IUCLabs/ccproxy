@@ -5,7 +5,8 @@ Anthropic-compatible proxy that issues virtual API keys backed by Claude subscri
 **Status:** early development. With `DB_HOST` set, requests are checked against
 the keys in the Postgres store; without it, against a fixed set of keys from a
 development config file. Setup-tokens can come from Vault instead of the config
-file. Key issuance is not implemented yet.
+file. With `OIDC_ISSUER_URL` set, callers exchange a Vault identity token for a
+key.
 
 Claude Code is the only supported client. ccproxy never changes a request's
 identity, user agent or system prompt.
@@ -24,6 +25,7 @@ make build
 | `POST /v1/messages` | Proxied to the upstream |
 | `POST /v1/messages/count_tokens` | Proxied to the upstream |
 | `GET /v1/models` | Proxied to the upstream |
+| `POST /ccproxy/v1/keys` | Issues a key; only with `OIDC_ISSUER_URL` set, otherwise 404 |
 
 The virtual key is read from `x-api-key` or `Authorization: Bearer`. An unknown
 key gets a 401 and is never forwarded. Upstream, ccproxy removes both headers,
@@ -81,7 +83,7 @@ body; only the shutdown drain can end a stream early.
 | `DB_SSLMODE` | `verify-full` | libpq `sslmode`; set `PGSSLROOTCERT` to trust a private CA |
 | `KEY_RETENTION` | `720h` | How long a key is kept after it expires or is revoked before it is deleted, as a Go duration |
 | `KEY_REAPER_INTERVAL` | `1h` | Time between purges of keys past `KEY_RETENTION`, at least `1m`; the first purge starts at a random point in the first interval, and only one replica purges at a time |
-| `OIDC_ISSUER_URL` | unset | Issuer of callers' Vault identity tokens, such as `https://vault.example.com/v1/identity/oidc`; its JWKS checks each token's signature. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
+| `OIDC_ISSUER_URL` | unset | Issuer of callers' Vault identity tokens, such as `https://vault.example.com/v1/identity/oidc`; its JWKS checks each token's signature. Set it to serve key exchange; needs `DB_HOST`. Fetched with the TLS settings of the `VAULT_*` client variables such as `VAULT_CACERT`. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
 | `OIDC_AUDIENCE` | `ccproxy` | `aud` a caller's identity token must carry |
 
 ### Database
@@ -128,6 +130,42 @@ drain, each replica writes the latest time per key to the store's
 failed write is retried on the next flush; one after the drain is logged as
 lost. Each replica holds at most 100,000 keys between flushes; uses of further
 keys are dropped and logged.
+
+### Key exchange
+
+`POST /ccproxy/v1/keys` issues a key to a caller holding a Vault identity
+token whose `aud` is `OIDC_AUDIENCE`:
+
+```bash
+curl -X POST https://ccproxy.example.com/ccproxy/v1/keys \
+  -H "Authorization: Bearer $(vault read -field=token identity/oidc/token/ccproxy)" \
+  -d '{"role":"agents","ttl":"24h"}'
+```
+
+`ttl` is optional, a Go duration of at least `1s`; without it the key lives
+for the role's `ttl`, and a longer one is cut to the role's `max_ttl`. The
+token's `k8s.ns`/`k8s.sa` claims (as `<namespace>/<serviceaccount>`),
+`groups` and `sub` are matched against the role's bound service accounts,
+groups and entities. The key is recorded against `sub`; when the role sets
+`max_keys_per_client`, issuing a key revokes that subject's oldest active keys
+under the role so at most that many remain.
+
+A 201 response returns the key once; only its SHA-256 is stored, and it is
+never logged:
+
+```json
+{"id": "<uuid>", "key": "sk-ccp-...", "expires_at": "2026-12-29T00:00:00Z"}
+```
+
+| Status | Meaning |
+|---|---|
+| 400 | Body is not `{"role": ..., "ttl": ...}` or `ttl` is invalid |
+| 401 | Missing or invalid identity token |
+| 403 | The role does not exist or does not admit the caller; the two are not told apart |
+| 413 | Body over 4 KiB |
+| 503 | The issuer's keys or the database cannot be reached |
+
+Errors use the same JSON shape as the proxied API's.
 
 ### Vault
 

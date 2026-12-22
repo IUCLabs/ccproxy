@@ -534,3 +534,23 @@ func TestDoesNotReportRejectedKeys(t *testing.T) {
 		t.Errorf("uses = %v, want only the one accepted request", u.uses)
 	}
 }
+
+func TestGenerate(t *testing.T) {
+	seen := map[string]bool{}
+	for range 100 {
+		key, hash := Generate()
+		if !strings.HasPrefix(key, Prefix) || len(key) != len(Prefix)+keyLen {
+			t.Fatalf("key has wrong shape: prefix %v, length %d", strings.HasPrefix(key, Prefix), len(key))
+		}
+		if strings.Trim(key[len(Prefix):], keyChars) != "" {
+			t.Fatal("key has characters outside base62")
+		}
+		if want := sha256.Sum256([]byte(key)); !bytes.Equal(hash, want[:]) || len(hash) != store.HashLen {
+			t.Fatal("hash is not the key's SHA-256")
+		}
+		if seen[key] {
+			t.Fatal("duplicate key")
+		}
+		seen[key] = true
+	}
+}

@@ -47,6 +47,10 @@ func (f *fakeStore) GetSubscription(_ context.Context, name string) (store.Subsc
 	return store.Subscription{Name: name, Enabled: true}, f.lookupErr
 }
 
+func (f *fakeStore) CreateKey(_ context.Context, n store.NewKey) (store.Key, error) {
+	return store.Key{ID: "key-1", Role: n.Role, Subject: n.Subject, ExpiresAt: n.ExpiresAt}, f.lookupErr
+}
+
 type fakeCreds struct {
 	creds     vault.Credentials
 	err       error
@@ -464,6 +468,9 @@ func TestDBOpenerKeyLookupsFollowTheOpenStore(t *testing.T) {
 	if r, err := o.GetRole(t.Context(), "agents"); err != nil || r.Name != "agents" {
 		t.Errorf("GetRole = %+v, %v", r, err)
 	}
+	if k, err := o.CreateKey(t.Context(), store.NewKey{Role: "agents", Subject: "entity-1"}); err != nil || k.Subject != "entity-1" {
+		t.Errorf("CreateKey = %+v, %v", k, err)
+	}
 	o.Close()
 }
 
@@ -473,7 +480,8 @@ func TestRedactingStoreRedactsLookupErrors(t *testing.T) {
 	s := redactingStore{dbStore: inner, creds: vault.NewCredentials("ccproxy", password)}
 	_, kerr := s.LookupKey(t.Context(), nil)
 	_, rerr := s.GetRole(t.Context(), "agents")
-	for _, err := range []error{kerr, rerr} {
+	_, cerr := s.CreateKey(t.Context(), store.NewKey{})
+	for _, err := range []error{kerr, rerr, cerr} {
 		if err == nil || strings.Contains(err.Error(), password) || !strings.Contains(err.Error(), "[redacted]") {
 			t.Errorf("err = %v, want it redacted", err)
 		}
@@ -484,6 +492,9 @@ func TestRedactingStoreRedactsLookupErrors(t *testing.T) {
 	}
 	if _, err := s.GetRole(t.Context(), "agents"); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("GetRole err = %v, want store.ErrNotFound kept", err)
+	}
+	if _, err := s.CreateKey(t.Context(), store.NewKey{}); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("CreateKey err = %v, want store.ErrNotFound kept", err)
 	}
 }
 

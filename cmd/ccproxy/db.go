@@ -39,9 +39,11 @@ var (
 	errDBAuth = errors.New("database rejected credentials")
 )
 
-// dbStore is the part of *store.Store the opener and key checks need.
+// dbStore is the part of *store.Store the opener, key checks and key
+// exchange need.
 type dbStore interface {
 	keyauth.Store
+	CreateKey(ctx context.Context, n store.NewKey) (store.Key, error)
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -148,6 +150,11 @@ func (s redactingStore) GetRole(ctx context.Context, name string) (store.Role, e
 func (s redactingStore) GetSubscription(ctx context.Context, name string) (store.Subscription, error) {
 	sub, err := s.dbStore.GetSubscription(ctx, name)
 	return sub, s.redact(err)
+}
+
+func (s redactingStore) CreateKey(ctx context.Context, n store.NewKey) (store.Key, error) {
+	k, err := s.dbStore.CreateKey(ctx, n)
+	return k, s.redact(err)
 }
 
 func openStore(ctx context.Context, dsn string, log *slog.Logger) (dbStore, error) {
@@ -406,6 +413,11 @@ func (o *dbOpener) GetRole(ctx context.Context, name string) (store.Role, error)
 // GetSubscription implements keyauth.Store on whichever store is open.
 func (o *dbOpener) GetSubscription(ctx context.Context, name string) (store.Subscription, error) {
 	return withStore(o, func(s dbStore) (store.Subscription, error) { return s.GetSubscription(ctx, name) })
+}
+
+// CreateKey implements exchange.Store on whichever store is open.
+func (o *dbOpener) CreateKey(ctx context.Context, n store.NewKey) (store.Key, error) {
+	return withStore(o, func(s dbStore) (store.Key, error) { return s.CreateKey(ctx, n) })
 }
 
 // Ready reports whether the store has been opened. A failing ping does not

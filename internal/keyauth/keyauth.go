@@ -4,6 +4,7 @@ package keyauth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"log/slog"
@@ -20,6 +21,35 @@ import (
 
 // Prefix starts every virtual key ccproxy issues.
 const Prefix = "sk-ccp-"
+
+// keyChars is the base62 alphabet of the random part of a key.
+const keyChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+// keyLen is the length of the random part: 43 base62 characters carry
+// 256 bits.
+const keyLen = 43
+
+// Generate returns a new random key and its hash for the store.
+func Generate() (string, []byte) {
+	out := make([]byte, 0, len(Prefix)+keyLen)
+	out = append(out, Prefix...)
+	buf := make([]byte, 64)
+	for len(out) < cap(out) {
+		_, _ = rand.Read(buf)
+		for _, b := range buf {
+			// 248 = 4*62, so taking b%62 below it is unbiased.
+			if b < 248 && len(out) < cap(out) {
+				out = append(out, keyChars[b%62])
+			}
+		}
+	}
+	key := string(out)
+	h := Hash(key)
+	return key, h[:]
+}
+
+// Hash is the digest the store keeps of key.
+func Hash(key string) [sha256.Size]byte { return sha256.Sum256([]byte(key)) }
 
 // Defaults for Options.
 const (
@@ -127,7 +157,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 	if !strings.HasPrefix(key, Prefix) {
 		return proxy.Principal{}, proxy.ErrInvalidKey
 	}
-	hash := sha256.Sum256([]byte(key))
+	hash := Hash(key)
 	now := a.opts.Now()
 	cached, ok, failedAt := a.get(hash)
 	if ok && (a.fresh(cached, now) || (cached.valid && !now.Before(cached.keyExpiry))) {
