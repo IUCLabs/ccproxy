@@ -26,6 +26,16 @@ make build
 | `POST /v1/messages/count_tokens` | Proxied to the upstream |
 | `GET /v1/models` | Proxied to the upstream |
 | `POST /ccproxy/v1/keys` | Issues a key; only with `OIDC_ISSUER_URL` set, otherwise 404 |
+| `GET /ccproxy/v1/subscriptions` | Admin: lists subscriptions |
+| `GET`/`PUT`/`DELETE /ccproxy/v1/subscriptions/{alias}` | Admin: reads, creates or updates, or deletes a subscription |
+| `GET /ccproxy/v1/roles` | Admin: lists roles |
+| `GET`/`PUT`/`DELETE /ccproxy/v1/roles/{name}` | Admin: reads, creates or updates, or deletes a role |
+| `GET /ccproxy/v1/keys` | Admin: lists keys |
+| `DELETE /ccproxy/v1/keys/{id}` | Admin: revokes a key |
+| `POST /ccproxy/v1/keys/revoke` | Admin: revokes the keys matching a filter |
+
+Admin routes are served only with `OIDC_ISSUER_URL` set, otherwise 404, and
+need a Vault identity token whose `aud` is `OIDC_ADMIN_AUDIENCE`.
 
 The virtual key is read from `x-api-key` or `Authorization: Bearer`. An unknown
 key gets a 401 and is never forwarded. Upstream, ccproxy removes both headers,
@@ -85,6 +95,7 @@ body; only the shutdown drain can end a stream early.
 | `KEY_REAPER_INTERVAL` | `1h` | Time between purges of keys past `KEY_RETENTION`, at least `1m`; the first purge starts at a random point in the first interval, and only one replica purges at a time |
 | `OIDC_ISSUER_URL` | unset | Issuer of callers' Vault identity tokens, such as `https://vault.example.com/v1/identity/oidc`; its JWKS checks each token's signature. Set it to serve key exchange; needs `DB_HOST`. Fetched with the TLS settings of the `VAULT_*` client variables such as `VAULT_CACERT`. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
 | `OIDC_AUDIENCE` | `ccproxy` | `aud` a caller's identity token must carry |
+| `OIDC_ADMIN_AUDIENCE` | `ccproxy-admin` | `aud` an admin API caller's identity token must carry; must differ from `OIDC_AUDIENCE` |
 
 ### Database
 

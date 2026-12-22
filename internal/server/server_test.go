@@ -33,10 +33,13 @@ func TestHandlerRoutes(t *testing.T) {
 		{http.MethodPost, "/v1/complete", http.StatusNotFound},
 		{http.MethodGet, "/v1/models/some-model", http.StatusNotFound},
 		{http.MethodPost, "/ccproxy/v1/keys", http.StatusNotFound},
+		{http.MethodGet, "/ccproxy/v1/keys", http.StatusNotFound},
+		{http.MethodGet, "/ccproxy/v1/roles", http.StatusNotFound},
+		{http.MethodDelete, "/ccproxy/v1/keys/key-1", http.StatusNotFound},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			Handler(api, nil, nil).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			Handler(api, nil, nil, nil).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 			if rec.Code != tc.want {
 				t.Errorf("status = %d, want %d", rec.Code, tc.want)
 			}
@@ -46,7 +49,7 @@ func TestHandlerRoutes(t *testing.T) {
 
 func TestHandlerMountsKeys(t *testing.T) {
 	keys := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusCreated) })
-	h := Handler(http.NotFoundHandler(), nil, keys)
+	h := Handler(http.NotFoundHandler(), nil, keys, nil)
 	for _, tc := range []struct {
 		method string
 		want   int
@@ -59,6 +62,39 @@ func TestHandlerMountsKeys(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Errorf("%s /ccproxy/v1/keys = %d, want %d", tc.method, rec.Code, tc.want)
 		}
+	}
+}
+
+func TestHandlerMountsAdmin(t *testing.T) {
+	const exchanged, administered = http.StatusCreated, http.StatusAccepted
+	keys := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(exchanged) })
+	admin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(administered) })
+	api := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	for _, tc := range []struct {
+		keys         http.Handler
+		method, path string
+		want         int
+	}{
+		{keys, http.MethodPost, "/ccproxy/v1/keys", exchanged},
+		{keys, http.MethodGet, "/ccproxy/v1/keys", administered},
+		{keys, http.MethodGet, "/ccproxy/v1/keys?role=agents", administered},
+		{keys, http.MethodDelete, "/ccproxy/v1/keys/key-1", administered},
+		{keys, http.MethodPost, "/ccproxy/v1/keys/revoke", administered},
+		{keys, http.MethodGet, "/ccproxy/v1/roles", administered},
+		{keys, http.MethodPut, "/ccproxy/v1/roles/agents", administered},
+		{keys, http.MethodGet, "/ccproxy/v1/subscriptions/sub-1", administered},
+		{keys, http.MethodGet, "/ccproxy/v1/unknown", administered},
+		{keys, http.MethodPost, "/v1/messages", http.StatusTeapot},
+		{keys, http.MethodGet, "/ccproxy/v2/keys", http.StatusNotFound},
+		{nil, http.MethodPost, "/ccproxy/v1/keys", administered},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			Handler(api, nil, tc.keys, admin).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			if rec.Code != tc.want {
+				t.Errorf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
 	}
 }
 
@@ -75,12 +111,12 @@ func TestReadyz(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			Handler(http.NotFoundHandler(), tc.ready, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			Handler(http.NotFoundHandler(), tc.ready, nil, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 			if rec.Code != tc.want || !strings.Contains(rec.Body.String(), tc.body) {
 				t.Errorf("readyz = %d %q, want %d containing %q", rec.Code, rec.Body.String(), tc.want, tc.body)
 			}
 			rec = httptest.NewRecorder()
-			Handler(http.NotFoundHandler(), tc.ready, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			Handler(http.NotFoundHandler(), tc.ready, nil, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 			if rec.Code != http.StatusOK {
 				t.Errorf("healthz = %d, want 200 whatever readiness says", rec.Code)
 			}

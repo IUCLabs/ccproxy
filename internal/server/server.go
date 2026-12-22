@@ -21,6 +21,9 @@ var APIRoutes = []string{
 // KeysRoute is the key exchange route.
 const KeysRoute = "POST /ccproxy/v1/keys"
 
+// AdminPrefix is the subtree served by the admin API, except KeysRoute.
+const AdminPrefix = "/ccproxy/v1/"
+
 // Options configures Serve.
 type Options struct {
 	// DrainTimeout bounds how long shutdown waits for requests in flight; <= 0 means config.DefaultDrainTimeout.
@@ -30,12 +33,14 @@ type Options struct {
 	Ready func() error
 	// Keys, if set, serves KeysRoute; otherwise it is a 404.
 	Keys http.Handler
+	// Admin, if set, serves AdminPrefix; otherwise it is a 404.
+	Admin http.Handler
 }
 
-// Handler returns the ccproxy routes, sending APIRoutes to api and, if keys is
-// set, KeysRoute to keys; any other path is a 404. /readyz answers 503 while
-// ready returns an error.
-func Handler(api http.Handler, ready func() error, keys http.Handler) http.Handler {
+// Handler returns the ccproxy routes, sending APIRoutes to api, KeysRoute to
+// keys and the rest of AdminPrefix to admin, each if set; any other path is a
+// 404. /readyz answers 503 while ready returns an error.
+func Handler(api http.Handler, ready func() error, keys, admin http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
@@ -55,6 +60,9 @@ func Handler(api http.Handler, ready func() error, keys http.Handler) http.Handl
 	if keys != nil {
 		mux.Handle(KeysRoute, keys)
 	}
+	if admin != nil {
+		mux.Handle(AdminPrefix, admin)
+	}
 	return mux
 }
 
@@ -65,7 +73,7 @@ func Serve(ctx context.Context, ln net.Listener, api http.Handler, opts Options)
 	if drain <= 0 {
 		drain = config.DefaultDrainTimeout
 	}
-	return serve(ctx, ln, Handler(api, opts.Ready, opts.Keys), drain)
+	return serve(ctx, ln, Handler(api, opts.Ready, opts.Keys, opts.Admin), drain)
 }
 
 func serve(ctx context.Context, ln net.Listener, h http.Handler, drain time.Duration) error {
