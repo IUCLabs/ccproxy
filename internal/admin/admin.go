@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -50,11 +51,13 @@ type Store interface {
 	ListRoles(ctx context.Context) ([]store.Role, error)
 	DeleteRole(ctx context.Context, name string) error
 	ListKeys(ctx context.Context, f store.KeyFilter) ([]store.Key, error)
-	RevokeKey(ctx context.Context, id, reason string) (store.Key, error)
+	RevokeKey(ctx context.Context, id, reason string) (store.Key, bool, error)
 	RevokeKeys(ctx context.Context, f store.KeyFilter, reason string) (int64, error)
 }
 
 const roleNameRule = "role name must be 1-63 characters of a-z, 0-9, '_' or '-', starting with a letter or digit"
+
+const subjectRule = "subject must be 1-128 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-'"
 
 // RevokedAdmin is the revoked_reason of keys revoked through this API.
 const RevokedAdmin = "admin"
@@ -363,8 +366,12 @@ func (h *handler) listKeys(w http.ResponseWriter, r *http.Request) {
 
 // keyFilter parses the list query. Errors never echo a value.
 func keyFilter(w http.ResponseWriter, r *http.Request) (store.KeyFilter, bool) {
-	q := r.URL.Query()
 	f := store.KeyFilter{Limit: DefaultKeyLimit}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		badRequest(w, "query string is malformed")
+		return f, false
+	}
 	for name, vals := range q {
 		if len(vals) != 1 {
 			badRequest(w, "query parameters may appear at most once")
@@ -379,6 +386,10 @@ func keyFilter(w http.ResponseWriter, r *http.Request) (store.KeyFilter, bool) {
 			}
 			f.Role = v
 		case "subject":
+			if v != "" && store.ValidateSubject(v) != nil {
+				badRequest(w, subjectRule)
+				return f, false
+			}
 			f.Subject = v
 		case "active":
 			if v != "true" && v != "false" {
@@ -404,12 +415,14 @@ func keyFilter(w http.ResponseWriter, r *http.Request) (store.KeyFilter, bool) {
 func (h *handler) revokeKey(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := h.storeCtx(r)
 	defer cancel()
-	k, err := h.store.RevokeKey(ctx, r.PathValue("id"), RevokedAdmin)
+	k, changed, err := h.store.RevokeKey(ctx, r.PathValue("id"), RevokedAdmin)
 	if err != nil {
 		h.storeError(w, err, "key")
 		return
 	}
-	h.log.Info("admin action", "action", "key.revoke", "identity", callerOf(r), "key_id", k.ID, "role", k.Role)
+	if changed {
+		h.log.Info("admin action", "action", "key.revoke", "identity", callerOf(r), "key_id", k.ID, "role", k.Role)
+	}
 	writeJSON(w, http.StatusOK, keyOut(k))
 }
 
@@ -424,6 +437,10 @@ func (h *handler) revokeKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Role != "" && store.ValidateRoleName(req.Role) != nil {
 		badRequest(w, roleNameRule)
+		return
+	}
+	if req.Subject != "" && store.ValidateSubject(req.Subject) != nil {
+		badRequest(w, subjectRule)
 		return
 	}
 	ctx, cancel := h.storeCtx(r)

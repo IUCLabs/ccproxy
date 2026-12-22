@@ -53,26 +53,27 @@ func (s *memStore) ListKeys(_ context.Context, f store.KeyFilter) ([]store.Key, 
 	return out, nil
 }
 
-func (s *memStore) RevokeKey(_ context.Context, id, reason string) (store.Key, error) {
+func (s *memStore) RevokeKey(_ context.Context, id, reason string) (store.Key, bool, error) {
 	unlock, err := s.enter()
 	defer unlock()
 	if err != nil {
-		return store.Key{}, err
+		return store.Key{}, false, err
 	}
 	if !isUUID(id) {
-		return store.Key{}, store.ErrNotFound
+		return store.Key{}, false, store.ErrNotFound
 	}
 	for i, k := range s.keys {
 		if k.ID == id {
-			if k.RevokedAt == nil {
-				now := s.tick()
-				k.RevokedAt, k.RevokedReason = &now, reason
-				s.keys[i] = k
+			if k.RevokedAt != nil {
+				return k, false, nil
 			}
-			return k, nil
+			now := s.tick()
+			k.RevokedAt, k.RevokedReason = &now, reason
+			s.keys[i] = k
+			return k, true, nil
 		}
 	}
-	return store.Key{}, store.ErrNotFound
+	return store.Key{}, false, store.ErrNotFound
 }
 
 func (s *memStore) RevokeKeys(_ context.Context, f store.KeyFilter, reason string) (int64, error) {
@@ -191,6 +192,15 @@ func TestKeyListQueryValidation(t *testing.T) {
 		"?role=user%40example.com",
 		"?role=a&role=b",
 		"?state=user%40example.com",
+		"?subject=user%40example.com",
+		"?subject=user@example.com",
+		"?role=agents&subject=user%40example.com",
+		"?subject=" + strings.Repeat("a", 129),
+		"?subject=entity%2F1",
+		"?role=agents;active=true",
+		"?active=true;subject=user%40example.com",
+		"?subject=%zz",
+		"?subject=user%40example.com&x=%zz",
 	} {
 		rec := e.do("GET", "/ccproxy/v1/keys"+q, "")
 		body := rec.Body.String()
@@ -293,13 +303,16 @@ func TestRevokeKeysValidation(t *testing.T) {
 		`{"role":"user@example.com"}`,
 		`{"role":"agents","active":true}`,
 		`{"role":"agents"} {}`,
+		`{"subject":"user@example.com"}`,
+		`{"role":"agents","subject":"user@example.com"}`,
+		`{"subject":"entity/1"}`,
 		`[]`,
 		``,
 	} {
 		rec := e.do("POST", "/ccproxy/v1/keys/revoke", body)
 		resp := rec.Body.String()
 		expectError(t, rec, 400, "invalid_request_error")
-		if strings.Contains(resp, subName) {
+		if strings.Contains(resp, subName) || strings.Contains(e.logs.String(), subName) {
 			t.Errorf("%q: value echoed: %s", body, resp)
 		}
 	}
@@ -313,6 +326,8 @@ func TestKeyAuditLog(t *testing.T) {
 	seedKeys(e)
 	expect(t, e.do("GET", "/ccproxy/v1/keys", ""), 200)
 	expect(t, e.do("DELETE", "/ccproxy/v1/keys/"+keyD, ""), 200)
+	expect(t, e.do("DELETE", "/ccproxy/v1/keys/"+keyD, ""), 200)
+	expect(t, e.do("DELETE", "/ccproxy/v1/keys/"+keyB, ""), 200)
 	expect(t, e.do("POST", "/ccproxy/v1/keys/revoke", `{"role":"agents","subject":"entity-1"}`), 200)
 	expectError(t, e.do("DELETE", "/ccproxy/v1/keys/"+keyD[:35]+"0", ""), 404, "not_found_error")
 

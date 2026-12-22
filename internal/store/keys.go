@@ -20,6 +20,17 @@ const RevokedMaxKeysPerClient = "max_keys_per_client"
 
 var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+var subjectRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// ValidateSubject checks a subject filter without echoing it in the error,
+// since a caller may pass an email by mistake.
+func ValidateSubject(subject string) error {
+	if !subjectRE.MatchString(subject) {
+		return invalidf("subject must match %s", subjectRE)
+	}
+	return nil
+}
+
 // Key is an issued key's record. The hash is write-only: no read returns it.
 type Key struct {
 	ID            string
@@ -189,19 +200,28 @@ LIMIT $4::int`, f.Role, f.Subject, f.Active, limit)
 	return out, mapErr(rows.Err())
 }
 
-// RevokeKey revokes one key. Revoking an already revoked key keeps its
-// original time and reason.
-func (s *Store) RevokeKey(ctx context.Context, id, reason string) (Key, error) {
+// RevokeKey revokes one key and reports whether it was unrevoked before.
+// Revoking an already revoked key keeps its original time and reason.
+func (s *Store) RevokeKey(ctx context.Context, id, reason string) (Key, bool, error) {
 	if !uuidRE.MatchString(id) {
-		return Key{}, ErrNotFound
+		return Key{}, false, ErrNotFound
 	}
-	k, err := scanKey(s.pool.QueryRow(ctx, `
+	var k Key
+	var changed bool
+	err := s.pool.QueryRow(ctx, `
+WITH old AS (
+    SELECT id AS old_id, revoked_at IS NULL AS was_unrevoked
+    FROM keys WHERE id = $1::text::uuid
+    FOR UPDATE
+)
 UPDATE keys SET
     revoked_at = COALESCE(revoked_at, now()),
     revoked_reason = CASE WHEN revoked_at IS NULL THEN $2::text ELSE revoked_reason END
-WHERE id = $1::text::uuid
-RETURNING `+keyColumns, id, reason))
-	return k, mapErr(err)
+FROM old
+WHERE id = old.old_id
+RETURNING `+keyColumns+`, old.was_unrevoked`, id, reason).Scan(&k.ID, &k.Role, &k.Subject, &k.ClientName,
+		&k.IssuedAt, &k.ExpiresAt, &k.RevokedAt, &k.RevokedReason, &k.LastUsedAt, &changed)
+	return k, changed, mapErr(err)
 }
 
 // RevokeKeys revokes every unrevoked key matching f's role and subject and

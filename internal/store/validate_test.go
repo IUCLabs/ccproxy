@@ -203,6 +203,23 @@ func TestKeyActive(t *testing.T) {
 	}
 }
 
+func TestValidateSubject(t *testing.T) {
+	for _, ok := range []string{"entity-1", "0b6c1f2e-9a1d-4c3b-8e2f-1a2b3c4d5e6f", "system:serviceaccount:ns:sa", "a.b_c", strings.Repeat("a", 128)} {
+		if err := ValidateSubject(ok); err != nil {
+			t.Errorf("ValidateSubject(%q) = %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", testName, "a/b", "a b", "é", strings.Repeat("a", 129), "a\n"} {
+		err := ValidateSubject(bad)
+		if !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateSubject(%q) = %v, want ErrInvalid", bad, err)
+		}
+		if err != nil && strings.Contains(err.Error(), testName) {
+			t.Errorf("error echoes subject: %v", err)
+		}
+	}
+}
+
 // Inputs that cannot match a row are answered without touching the pool, so a
 // Store with no pool must handle them.
 func TestRejectsWithoutQuerying(t *testing.T) {
@@ -214,7 +231,7 @@ func TestRejectsWithoutQuerying(t *testing.T) {
 	if _, err := s.GetKey(ctx, "not-a-uuid"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("GetKey(bad id) = %v, want ErrNotFound", err)
 	}
-	if _, err := s.RevokeKey(ctx, "12345", "x"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.RevokeKey(ctx, "12345", "x"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("RevokeKey(bad id) = %v, want ErrNotFound", err)
 	}
 	if _, err := s.RevokeKeys(ctx, KeyFilter{}, "x"); !errors.Is(err, ErrInvalid) {

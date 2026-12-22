@@ -292,13 +292,16 @@ func TestKeyLifecycle(t *testing.T) {
 		t.Fatalf("last_used_at = %v, %v; want %v", got.LastUsedAt, err, used)
 	}
 
-	revoked, err := s.RevokeKey(ctx, k.ID, "admin")
-	if err != nil || revoked.RevokedAt == nil || revoked.RevokedReason != "admin" || revoked.Active(time.Now()) {
-		t.Fatalf("revoke = %+v, %v", revoked, err)
+	revoked, changed, err := s.RevokeKey(ctx, k.ID, "admin")
+	if err != nil || !changed || revoked.RevokedAt == nil || revoked.RevokedReason != "admin" || revoked.Active(time.Now()) {
+		t.Fatalf("revoke = %+v, %v, %v", revoked, changed, err)
 	}
-	again, err := s.RevokeKey(ctx, k.ID, "later")
-	if err != nil || again.RevokedReason != "admin" || !again.RevokedAt.Equal(*revoked.RevokedAt) {
-		t.Fatalf("re-revoke = %+v, %v; want original kept", again, err)
+	again, changed, err := s.RevokeKey(ctx, k.ID, "later")
+	if err != nil || changed || again.RevokedReason != "admin" || !again.RevokedAt.Equal(*revoked.RevokedAt) {
+		t.Fatalf("re-revoke = %+v, %v, %v; want original kept, unchanged", again, changed, err)
+	}
+	if _, _, err := s.RevokeKey(ctx, "00000000-0000-4000-8000-000000000999", "admin"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoke missing = %v, want ErrNotFound", err)
 	}
 }
 
@@ -319,7 +322,7 @@ func TestListAndBulkRevoke(t *testing.T) {
 		t.Fatalf("list by subject = %d, %v", len(bySubject), err)
 	}
 
-	if _, err := s.RevokeKey(ctx, a.ID, "admin"); err != nil {
+	if _, _, err := s.RevokeKey(ctx, a.ID, "admin"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	active, err := s.ListKeys(ctx, KeyFilter{Active: new(true)})
@@ -361,7 +364,7 @@ WHERE keys.id = v.id`, oldest.ID, middle.ID, newest.ID, tied.ID)
 	if err != nil {
 		t.Fatalf("backdate: %v", err)
 	}
-	if _, err := s.RevokeKey(ctx, middle.ID, "admin"); err != nil {
+	if _, _, err := s.RevokeKey(ctx, middle.ID, "admin"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	ids := func(ks []Key) []string {
@@ -458,7 +461,7 @@ func TestPurgeKeys(t *testing.T) {
 	seedRole(t, s, 0)
 	live := issue(t, s, "sk-ccp-live", "agents/default", 0)
 	gone := issue(t, s, "sk-ccp-gone", "agents/default", 0)
-	if _, err := s.RevokeKey(ctx, gone.ID, "admin"); err != nil {
+	if _, _, err := s.RevokeKey(ctx, gone.ID, "admin"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 
