@@ -105,13 +105,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		p.log.Error("key check failed", "path", r.URL.Path, "err", err)
-		writeError(w, http.StatusServiceUnavailable, "api_error", "key check unavailable")
+		WriteError(w, http.StatusServiceUnavailable, "api_error", "key check unavailable")
 		return
 	}
 	token, err := p.tokens.Token(r.Context(), principal.Subscription)
 	if err != nil {
 		p.log.Error("subscription token unavailable", "path", r.URL.Path, "err", err)
-		writeError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
+		WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
 		return
 	}
 	p.rp.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenCtxKey{}, token)))
@@ -119,7 +119,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) reject(w http.ResponseWriter, r *http.Request, reason string) {
 	p.log.Info("request rejected", "path", r.URL.Path, "reason", reason)
-	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid API key")
+	WriteError(w, http.StatusUnauthorized, "authentication_error", "invalid API key")
 }
 
 func (p *Proxy) upstreamError(w http.ResponseWriter, r *http.Request, err error) {
@@ -128,7 +128,7 @@ func (p *Proxy) upstreamError(w http.ResponseWriter, r *http.Request, err error)
 		return
 	}
 	p.log.Warn("upstream request failed", "path", r.URL.Path, "err", err)
-	writeError(w, http.StatusBadGateway, "api_error", "upstream unavailable")
+	WriteError(w, http.StatusBadGateway, "api_error", "upstream unavailable")
 }
 
 // clientKey returns the virtual key from x-api-key or a Bearer Authorization.
@@ -168,7 +168,8 @@ func mergeBeta(values []string) string {
 	return strings.Join(flags, ",")
 }
 
-func writeError(w http.ResponseWriter, status int, typ, msg string) {
+// WriteError writes an error body in the Anthropic API's shape.
+func WriteError(w http.ResponseWriter, status int, typ, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{

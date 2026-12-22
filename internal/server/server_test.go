@@ -36,11 +36,29 @@ func TestHandlerRoutes(t *testing.T) {
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			Handler(api, nil).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+			Handler(api, nil, nil).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 			if rec.Code != tc.want {
 				t.Errorf("status = %d, want %d", rec.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestHandlerMountsKeys(t *testing.T) {
+	keys := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusCreated) })
+	h := Handler(http.NotFoundHandler(), nil, keys)
+	for _, tc := range []struct {
+		method string
+		want   int
+	}{
+		{http.MethodPost, http.StatusCreated},
+		{http.MethodGet, http.StatusMethodNotAllowed},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, "/ccproxy/v1/keys", nil))
+		if rec.Code != tc.want {
+			t.Errorf("%s /ccproxy/v1/keys = %d, want %d", tc.method, rec.Code, tc.want)
+		}
 	}
 }
 
@@ -57,12 +75,12 @@ func TestReadyz(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			Handler(http.NotFoundHandler(), tc.ready).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			Handler(http.NotFoundHandler(), tc.ready, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 			if rec.Code != tc.want || !strings.Contains(rec.Body.String(), tc.body) {
 				t.Errorf("readyz = %d %q, want %d containing %q", rec.Code, rec.Body.String(), tc.want, tc.body)
 			}
 			rec = httptest.NewRecorder()
-			Handler(http.NotFoundHandler(), tc.ready).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			Handler(http.NotFoundHandler(), tc.ready, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 			if rec.Code != http.StatusOK {
 				t.Errorf("healthz = %d, want 200 whatever readiness says", rec.Code)
 			}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/IUCLabs/ccproxy/internal/config"
 	"github.com/IUCLabs/ccproxy/internal/devconfig"
+	"github.com/IUCLabs/ccproxy/internal/exchange"
+	"github.com/IUCLabs/ccproxy/internal/identity"
 	"github.com/IUCLabs/ccproxy/internal/keyauth"
 	"github.com/IUCLabs/ccproxy/internal/lastused"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
@@ -97,6 +100,10 @@ func newServeCmd() *cobra.Command {
 				used = lastused.New(db.toucher, log, lastused.Options{})
 				auth = keyauth.New(db, log, keyauth.Options{Used: used.Used})
 			}
+			keysHandler, err := newKeysHandler(cfg, db, log)
+			if err != nil {
+				return err
+			}
 			hasKeySource := cfg.DevConfigFile != "" || db != nil
 			ready := readiness(hasKeySource, vaultReady, dbReady)
 			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log)
@@ -112,7 +119,7 @@ func newServeCmd() *cobra.Command {
 			if !hasKeySource {
 				log.Warn("neither DB_HOST nor DEV_CONFIG_FILE set; every API request will be rejected")
 			}
-			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready}
+			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready, Keys: keysHandler}
 			return runServe(cmd.Context(), vc, db, func(ctx context.Context) error {
 				if db != nil {
 					// deferred, so both stop after the server drains and before the store closes
@@ -123,6 +130,25 @@ func newServeCmd() *cobra.Command {
 			})
 		},
 	}
+}
+
+// newKeysHandler returns the key exchange handler, or nil when OIDC is off.
+func newKeysHandler(cfg config.Config, db *dbOpener, log *slog.Logger) (http.Handler, error) {
+	if !cfg.OIDC.Enabled() {
+		return nil, nil
+	}
+	if db == nil {
+		return nil, errors.New("OIDC_ISSUER_URL is set but DB_HOST is not: issued keys are kept in the database")
+	}
+	client, err := vault.HTTPClient(cfg.Vault.AllowInsecureHTTP)
+	if err != nil {
+		return nil, err
+	}
+	v, err := identity.New(cfg.OIDC.IssuerURL, cfg.OIDC.Audience, identity.Options{HTTPClient: client})
+	if err != nil {
+		return nil, err
+	}
+	return exchange.New(v, db, log, exchange.Options{}), nil
 }
 
 // runServe runs Vault's and the database's background loops beside serve and

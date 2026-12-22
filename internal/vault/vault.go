@@ -152,12 +152,9 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 		return nil, errors.New("VAULT_AGENT_ADDR is not supported: unset it and use VAULT_ADDR")
 	}
 
-	vc := vaultapi.DefaultConfig()
-	if vc.Error != nil {
-		return nil, fmt.Errorf("vault client environment: %w", vc.Error)
-	}
-	if tc := vc.TLSConfig(); !cfg.AllowInsecureHTTP && (tc == nil || tc.InsecureSkipVerify) {
-		return nil, errors.New("VAULT_SKIP_VERIFY turns off certificate checks: unset it or set VAULT_ALLOW_INSECURE_HTTP=true")
+	vc, err := envConfig(cfg.AllowInsecureHTTP)
+	if err != nil {
+		return nil, err
 	}
 	vc.Address = cfg.Addr
 	api, err := vaultapi.NewClient(vc)
@@ -177,6 +174,32 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}, reads: map[string]*readFlight{}}, nil
+}
+
+// envConfig reads the standard VAULT_* client environment, refusing
+// VAULT_SKIP_VERIFY unless allowInsecure.
+func envConfig(allowInsecure bool) (*vaultapi.Config, error) {
+	vc := vaultapi.DefaultConfig()
+	if vc.Error != nil {
+		return nil, fmt.Errorf("vault client environment: %w", vc.Error)
+	}
+	if tc := vc.TLSConfig(); !allowInsecure && (tc == nil || tc.InsecureSkipVerify) {
+		return nil, errors.New("VAULT_SKIP_VERIFY turns off certificate checks: unset it or set VAULT_ALLOW_INSECURE_HTTP=true")
+	}
+	return vc, nil
+}
+
+// HTTPClient returns a client with the TLS settings the standard VAULT_*
+// variables give, such as VAULT_CACERT, for other requests to Vault such as
+// identity token discovery. It sets no timeout and follows no redirects.
+func HTTPClient(allowInsecure bool) (*http.Client, error) {
+	vc, err := envConfig(allowInsecure)
+	if err != nil {
+		return nil, err
+	}
+	c := *vc.HttpClient
+	c.Timeout = 0
+	return &c, nil
 }
 
 func validPath(p string) bool {
