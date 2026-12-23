@@ -14,8 +14,8 @@ import (
 // segments.
 const maxNameLen = 255
 
-// Subscription is the metadata of one upstream subscription. Its OAuth token
-// lives in Vault under the same name, never here.
+// Subscription is the metadata of one upstream subscription, identified by
+// its Alias. Its OAuth token lives in Vault under Name, never here.
 type Subscription struct {
 	Name           string
 	Alias          string
@@ -56,15 +56,21 @@ func ValidateSubscriptionName(name string) error {
 	return nil
 }
 
+// ValidateAlias checks a subscription alias without echoing it in the error,
+// since a caller may pass a name by mistake.
+func ValidateAlias(alias string) error {
+	if !identifierRE.MatchString(alias) {
+		return invalidf("alias must match %s", identifierRE)
+	}
+	return nil
+}
+
 // Validate checks the fields PutSubscription writes.
 func (s Subscription) Validate() error {
 	if err := ValidateSubscriptionName(s.Name); err != nil {
 		return err
 	}
-	if !identifierRE.MatchString(s.Alias) {
-		return invalidf("alias must match %s", identifierRE)
-	}
-	return nil
+	return ValidateAlias(s.Alias)
 }
 
 const subscriptionColumns = `name, alias, enabled, token_expires_at, created_at, updated_at`
@@ -75,8 +81,8 @@ func scanSubscription(row interface{ Scan(...any) error }) (Subscription, error)
 	return s, err
 }
 
-// PutSubscription creates or replaces a subscription's metadata by name and
-// returns the stored row.
+// PutSubscription creates or replaces a subscription's metadata by alias and
+// returns the stored row. A name held by another alias is ErrConflict.
 func (s *Store) PutSubscription(ctx context.Context, sub Subscription) (Subscription, error) {
 	if err := sub.Validate(); err != nil {
 		return Subscription{}, err
@@ -84,8 +90,8 @@ func (s *Store) PutSubscription(ctx context.Context, sub Subscription) (Subscrip
 	row := s.pool.QueryRow(ctx, `
 INSERT INTO subscriptions (name, alias, enabled, token_expires_at)
 VALUES ($1, $2, $3, $4)
-ON CONFLICT (name) DO UPDATE SET
-    alias = EXCLUDED.alias,
+ON CONFLICT (alias) DO UPDATE SET
+    name = EXCLUDED.name,
     enabled = EXCLUDED.enabled,
     token_expires_at = EXCLUDED.token_expires_at,
     updated_at = now()
@@ -95,10 +101,10 @@ RETURNING `+subscriptionColumns,
 	return got, mapErr(err)
 }
 
-// GetSubscription returns one subscription by name.
-func (s *Store) GetSubscription(ctx context.Context, name string) (Subscription, error) {
+// GetSubscription returns one subscription by alias.
+func (s *Store) GetSubscription(ctx context.Context, alias string) (Subscription, error) {
 	got, err := scanSubscription(s.pool.QueryRow(ctx,
-		`SELECT `+subscriptionColumns+` FROM subscriptions WHERE name = $1`, name))
+		`SELECT `+subscriptionColumns+` FROM subscriptions WHERE alias = $1`, alias))
 	return got, mapErr(err)
 }
 
@@ -120,9 +126,9 @@ func (s *Store) ListSubscriptions(ctx context.Context) ([]Subscription, error) {
 	return out, mapErr(rows.Err())
 }
 
-// DeleteSubscription removes a subscription. It fails with ErrInUse while any
-// role still names it.
-func (s *Store) DeleteSubscription(ctx context.Context, name string) error {
+// DeleteSubscription removes a subscription by alias. It fails with ErrInUse
+// while any role still lists it.
+func (s *Store) DeleteSubscription(ctx context.Context, alias string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -132,17 +138,17 @@ func (s *Store) DeleteSubscription(ctx context.Context, name string) error {
 	// The row lock makes a concurrent PutRole naming this subscription wait,
 	// then see it gone.
 	var locked string
-	if err := tx.QueryRow(ctx, `SELECT name FROM subscriptions WHERE name = $1 FOR UPDATE`, name).Scan(&locked); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT alias FROM subscriptions WHERE alias = $1 FOR UPDATE`, alias).Scan(&locked); err != nil {
 		return mapErr(err)
 	}
 	var roles int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM roles WHERE $1 = ANY (subscriptions)`, name).Scan(&roles); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM roles WHERE $1 = ANY (subscriptions)`, alias).Scan(&roles); err != nil {
 		return err
 	}
 	if roles > 0 {
-		return fmt.Errorf("%w: subscription is named by %d role(s)", ErrInUse, roles)
+		return fmt.Errorf("%w: subscription is listed by %d role(s)", ErrInUse, roles)
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM subscriptions WHERE name = $1`, name); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM subscriptions WHERE alias = $1`, alias); err != nil {
 		return mapErr(err)
 	}
 	return tx.Commit(ctx)

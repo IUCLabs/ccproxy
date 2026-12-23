@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -62,7 +63,7 @@ func hashOf(key string) []byte {
 func seedRole(t *testing.T, s *Store, maxKeys int) Role {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := s.PutSubscription(ctx, Subscription{Name: testName, Alias: "max-a", Enabled: true}); err != nil {
+	if _, err := s.PutSubscription(ctx, Subscription{Name: testName, Alias: testAlias, Enabled: true}); err != nil {
 		t.Fatalf("put subscription: %v", err)
 	}
 	r := validRole()
@@ -124,41 +125,79 @@ func TestSubscriptionCRUD(t *testing.T) {
 	ctx := context.Background()
 	exp := time.Now().Add(365 * 24 * time.Hour).Truncate(time.Microsecond)
 
-	got, err := s.PutSubscription(ctx, Subscription{Name: testName, Alias: "max-a", Enabled: true, TokenExpiresAt: &exp})
+	got, err := s.PutSubscription(ctx, Subscription{Name: testName, Alias: testAlias, Enabled: true, TokenExpiresAt: &exp})
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if got.Name != testName || got.Alias != "max-a" || !got.Enabled || !got.TokenExpiresAt.Equal(exp) {
+	if got.Name != testName || got.Alias != testAlias || !got.Enabled || !got.TokenExpiresAt.Equal(exp) {
 		t.Fatalf("put returned %+v", got)
 	}
+	created := got.CreatedAt
 
-	if _, err := s.PutSubscription(ctx, Subscription{Name: testName, Alias: "max-b"}); err != nil {
-		t.Fatalf("update: %v", err)
+	const renamed = "renamed@example.com"
+	if _, err := s.PutSubscription(ctx, Subscription{Name: renamed, Alias: testAlias}); err != nil {
+		t.Fatalf("rename: %v", err)
 	}
-	got, err = s.GetSubscription(ctx, testName)
-	if err != nil || got.Alias != "max-b" || got.Enabled || got.TokenExpiresAt != nil {
-		t.Fatalf("get after update = %+v, %v", got, err)
+	got, err = s.GetSubscription(ctx, testAlias)
+	if err != nil || got.Name != renamed || got.Enabled || got.TokenExpiresAt != nil || !got.CreatedAt.Equal(created) {
+		t.Fatalf("get after rename = %+v, %v; want the new name and created_at %v", got, err, created)
 	}
 
-	if _, err := s.PutSubscription(ctx, Subscription{Name: "other@example.com", Alias: "max-b"}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("duplicate alias = %v, want ErrConflict", err)
+	_, err = s.PutSubscription(ctx, Subscription{Name: renamed, Alias: "max-b"})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("second alias taking a name = %v, want ErrConflict", err)
 	}
-	if _, err := s.PutSubscription(ctx, Subscription{Name: "other@example.com", Alias: "max-c"}); err != nil {
+	if strings.Contains(err.Error(), "example.com") {
+		t.Fatalf("conflict error %q leaks the name", err)
+	}
+	if _, err := s.PutSubscription(ctx, Subscription{Name: "other@example.com", Alias: "max-b"}); err != nil {
 		t.Fatalf("put second: %v", err)
 	}
+	if _, err := s.PutSubscription(ctx, Subscription{Name: renamed, Alias: "max-b"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renaming onto a taken name = %v, want ErrConflict", err)
+	}
 	list, err := s.ListSubscriptions(ctx)
-	if err != nil || len(list) != 2 || list[0].Alias != "max-b" || list[1].Alias != "max-c" {
+	if err != nil || len(list) != 2 || list[0].Alias != testAlias || list[1].Alias != "max-b" || list[1].Name != "other@example.com" {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
 
-	if err := s.DeleteSubscription(ctx, "other@example.com"); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
 	if _, err := s.GetSubscription(ctx, "other@example.com"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("get deleted = %v, want ErrNotFound", err)
+		t.Fatalf("get by name = %v, want ErrNotFound", err)
 	}
 	if err := s.DeleteSubscription(ctx, "other@example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete by name = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteSubscription(ctx, "max-b"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := s.GetSubscription(ctx, "max-b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get deleted = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteSubscription(ctx, "max-b"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("delete missing = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRoleSurvivesSubscriptionRename(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	seedRole(t, s, 0)
+
+	r := validRole()
+	r.Subscriptions = []string{testAlias, "max-missing"}
+	if _, err := s.PutRole(ctx, r); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("role listing an unknown alias = %v, want ErrInvalid", err)
+	}
+
+	if _, err := s.PutSubscription(ctx, Subscription{Name: "renamed@example.com", Alias: testAlias, Enabled: true}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	got, err := s.GetRole(ctx, "agents")
+	if err != nil || len(got.Subscriptions) != 1 || got.Subscriptions[0] != testAlias {
+		t.Fatalf("role after rename = %+v, %v", got, err)
+	}
+	if err := s.DeleteSubscription(ctx, testAlias); !errors.Is(err, ErrInUse) {
+		t.Fatalf("delete renamed subscription in use = %v, want ErrInUse", err)
 	}
 }
 
@@ -173,12 +212,12 @@ func TestRoleCRUD(t *testing.T) {
 
 	got := seedRole(t, s, 5)
 	if got.TTL != r.TTL || got.MaxTTL != r.MaxTTL || got.MaxKeysPerClient != 5 ||
-		len(got.Subscriptions) != 1 || got.Subscriptions[0] != testName ||
+		len(got.Subscriptions) != 1 || got.Subscriptions[0] != testAlias ||
 		len(got.BoundServiceAccounts) != 1 || len(got.BoundGroups) != 0 {
 		t.Fatalf("put returned %+v", got)
 	}
 
-	if err := s.DeleteSubscription(ctx, testName); !errors.Is(err, ErrInUse) {
+	if err := s.DeleteSubscription(ctx, testAlias); !errors.Is(err, ErrInUse) {
 		t.Fatalf("delete subscription in use = %v, want ErrInUse", err)
 	}
 
@@ -206,7 +245,7 @@ func TestRoleCRUD(t *testing.T) {
 	if err := s.DeleteRole(ctx, "agents"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("delete missing role = %v, want ErrNotFound", err)
 	}
-	if err := s.DeleteSubscription(ctx, testName); err != nil {
+	if err := s.DeleteSubscription(ctx, testAlias); err != nil {
 		t.Fatalf("delete freed subscription: %v", err)
 	}
 }

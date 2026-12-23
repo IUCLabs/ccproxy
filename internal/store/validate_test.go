@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +15,15 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const testName = "user@example.com"
+const (
+	testName  = "user@example.com"
+	testAlias = "max-a"
+)
 
 func validRole() Role {
 	return Role{
 		Name:                 "agents",
-		Subscriptions:        []string{testName},
+		Subscriptions:        []string{testAlias},
 		TTL:                  168 * time.Hour,
 		MaxTTL:               720 * time.Hour,
 		MaxKeysPerClient:     5,
@@ -74,9 +78,9 @@ func TestSubscriptionNameNeverInErrors(t *testing.T) {
 		}
 	}
 	r := validRole()
-	r.Subscriptions = []string{testName, testName}
-	if err := r.Validate(); err == nil || strings.Contains(err.Error(), "example.com") {
-		t.Fatalf("duplicate subscription error = %v", err)
+	r.Subscriptions = []string{testName}
+	if err := r.Validate(); !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "example.com") {
+		t.Fatalf("role listing a name = %v; want ErrInvalid without the name", err)
 	}
 }
 
@@ -93,16 +97,13 @@ func TestSubscriptionLogValueOmitsName(t *testing.T) {
 	}
 }
 
-func TestRoleLogValueOmitsSubscriptionNames(t *testing.T) {
+func TestRoleLogValue(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
 	r := validRole()
-	r.Subscriptions = []string{testName, "other@example.org"}
+	r.Subscriptions = []string{testAlias, "max-b"}
 	log.Info("loaded", "role", r)
 	out := buf.String()
-	if strings.Contains(out, "example.com") || strings.Contains(out, "example.org") {
-		t.Fatalf("log line leaks a subscription name: %s", out)
-	}
 	for _, want := range []string{`"name":"agents"`, `"subscriptions":2`, `"ttl":`, `"max_ttl":`} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("log line lacks %s: %s", want, out)
@@ -127,8 +128,12 @@ func TestRoleValidate(t *testing.T) {
 		{"max below ttl", func(r *Role) { r.MaxTTL = time.Hour }, false},
 		{"fractional max", func(r *Role) { r.MaxTTL += time.Millisecond }, false},
 		{"negative cap", func(r *Role) { r.MaxKeysPerClient = -1 }, false},
+		{"cap at int32 max", func(r *Role) { r.MaxKeysPerClient = math.MaxInt32 }, true},
+		{"cap above int32", func(r *Role) { r.MaxKeysPerClient = math.MaxInt32 + 1 }, false},
 		{"bad subscription", func(r *Role) { r.Subscriptions = []string{""} }, false},
-		{"duplicate subscription", func(r *Role) { r.Subscriptions = []string{testName, testName} }, false},
+		{"email-shaped subscription", func(r *Role) { r.Subscriptions = []string{testName} }, false},
+		{"upper-case subscription", func(r *Role) { r.Subscriptions = []string{"Max-a"} }, false},
+		{"duplicate subscription", func(r *Role) { r.Subscriptions = []string{testAlias, testAlias} }, false},
 		{"empty binding", func(r *Role) { r.BoundGroups = []string{""} }, false},
 	}
 	for _, tc := range cases {

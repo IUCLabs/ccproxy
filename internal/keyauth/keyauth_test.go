@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	goodKey = Prefix + "good"
-	subName = "user@example.com"
+	goodKey   = Prefix + "good"
+	subName   = "user@example.com"
+	subAlias  = "max-a"
+	otherName = "other@example.com"
 )
 
 var errDown = errors.New("connection refused")
@@ -40,10 +42,10 @@ func newFakeStore(now time.Time) *fakeStore {
 		keys: map[string]store.Key{
 			string(hashOf(goodKey)): {ID: "k1", Role: "agents", ExpiresAt: now.Add(time.Hour)},
 		},
-		roles: map[string]store.Role{"agents": {Name: "agents", Subscriptions: []string{subName, "other@example.com"}}},
+		roles: map[string]store.Role{"agents": {Name: "agents", Subscriptions: []string{subAlias, "max-b"}}},
 		subs: map[string]store.Subscription{
-			subName:             {Name: subName, Enabled: true},
-			"other@example.com": {Name: "other@example.com", Enabled: true},
+			subAlias: {Name: subName, Alias: subAlias, Enabled: true},
+			"max-b":  {Name: otherName, Alias: "max-b", Enabled: true},
 		},
 	}
 }
@@ -89,14 +91,14 @@ func (f *fakeStore) GetRole(_ context.Context, name string) (store.Role, error) 
 	return r, nil
 }
 
-func (f *fakeStore) GetSubscription(_ context.Context, name string) (store.Subscription, error) {
+func (f *fakeStore) GetSubscription(_ context.Context, alias string) (store.Subscription, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.subGets++
 	if f.err != nil {
 		return store.Subscription{}, f.err
 	}
-	sub, ok := f.subs[name]
+	sub, ok := f.subs[alias]
 	if !ok {
 		return store.Subscription{}, store.ErrNotFound
 	}
@@ -380,12 +382,27 @@ func TestCacheFullOfRejectedKeysStillCachesAcceptedOnes(t *testing.T) {
 func TestUsesFirstEnabledSubscription(t *testing.T) {
 	a, s, _, _ := setup(t)
 	s.set(func(f *fakeStore) {
-		f.subs[subName] = store.Subscription{Name: subName}
-		f.roles["agents"] = store.Role{Name: "agents", Subscriptions: []string{"gone@example.com", subName, "other@example.com"}}
+		f.subs[subAlias] = store.Subscription{Name: subName, Alias: subAlias}
+		f.roles["agents"] = store.Role{Name: "agents", Subscriptions: []string{"gone", subAlias, "max-b"}}
 	})
 	p, err := a.Authenticate(t.Context(), goodKey)
-	if err != nil || p.Subscription != "other@example.com" {
-		t.Errorf("Authenticate() = %q, %v; want the first enabled subscription", p.Subscription, err)
+	if err != nil || p.Subscription != otherName {
+		t.Errorf("Authenticate() = %q, %v; want the first enabled subscription's name", p.Subscription, err)
+	}
+}
+
+func TestRenamedSubscriptionAfterCacheExpiry(t *testing.T) {
+	a, s, c, _ := setup(t)
+	wantPrincipal(t, a, goodKey)
+	const renamed = "renamed@example.com"
+	s.set(func(f *fakeStore) {
+		f.subs[subAlias] = store.Subscription{Name: renamed, Alias: subAlias, Enabled: true}
+	})
+	wantPrincipal(t, a, goodKey)
+	c.advance(DefaultPositiveTTL)
+	p, err := a.Authenticate(t.Context(), goodKey)
+	if err != nil || p.Subscription != renamed {
+		t.Errorf("Authenticate() after rename = %q, %v; want %q", p.Subscription, err, renamed)
 	}
 }
 
@@ -403,11 +420,11 @@ func TestNoEnabledSubscriptionIsCached(t *testing.T) {
 		if f.lookups != 1 || f.subGets != 2 {
 			t.Errorf("key, subscription lookups = %d, %d; want 1, 2: the result is cached", f.lookups, f.subGets)
 		}
-		f.subs["other@example.com"] = store.Subscription{Name: "other@example.com", Enabled: true}
+		f.subs["max-b"] = store.Subscription{Name: otherName, Alias: "max-b", Enabled: true}
 	})
 	c.advance(DefaultPositiveTTL)
 	p, err := a.Authenticate(t.Context(), goodKey)
-	if err != nil || p.Subscription != "other@example.com" {
+	if err != nil || p.Subscription != otherName {
 		t.Errorf("Authenticate() after re-enabling = %q, %v; want the enabled subscription", p.Subscription, err)
 	}
 }
