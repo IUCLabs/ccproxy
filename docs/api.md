@@ -18,14 +18,14 @@ signed by `OIDC_ISSUER_URL` whose `aud` includes `OIDC_ADMIN_AUDIENCE`.
 |---|---|---|
 | `OIDC_ISSUER_URL` | unset | Enables the admin API and key exchange |
 | `OIDC_ADMIN_AUDIENCE` | `ccproxy-admin` | `aud` an admin token must carry |
-| `OIDC_AUDIENCE` | `ccproxy` | `aud` of key exchange tokens; startup fails if it equals `OIDC_ADMIN_AUDIENCE` |
+| `OIDC_AUDIENCE` | `ccproxy` | `aud` of key exchange tokens; with `OIDC_ISSUER_URL` set, startup fails if it equals `OIDC_ADMIN_AUDIENCE` |
 
 Any valid token with the admin audience has full access: restrict who can
 read the Vault OIDC role that mints it. The role is provisioned by the
 operator; its path below is a placeholder.
 
 ```bash
-export CCPROXY_TOKEN=$(vault read -field=token identity/oidc/token/<oidc-role>)
+export CCPROXY_TOKEN=$(vault read -field=token identity/oidc/token/<admin-oidc-role>)
 curl -H "Authorization: Bearer $CCPROXY_TOKEN" https://ccproxy.example.com/ccproxy/v1/roles
 ```
 
@@ -41,7 +41,7 @@ Each change is logged as `admin action` with the caller's identity.
 
 ## Conventions
 
-- Request and response bodies are JSON. Responses carry
+- Request and response bodies are JSON. Successful JSON responses carry
   `Cache-Control: no-store`.
 - Times are RFC 3339 strings. Durations are integer `*_seconds` fields.
   Arrays are never `null`; unset optional times are `null`.
@@ -66,7 +66,7 @@ Every error has the shape of the Anthropic API's:
 | 401 | `authentication_error` | See [Authentication](#authentication) |
 | 404 | `not_found_error` | The subscription, role or key does not exist |
 | 404 | `route_not_found_error` | No such admin route |
-| 405 | `invalid_request_error` | Method not allowed; `Allow` lists the allowed ones |
+| 405 | `invalid_request_error` | Method not allowed; `Allow` lists the allowed ones, except that `/ccproxy/v1/keys` sends `Allow: GET` although it also serves the `POST` key exchange |
 | 409 | `conflict_error` | Still in use, or conflicts with an existing row |
 | 413 | `invalid_request_error` | Body over 64 KiB |
 | 503 | `api_error` | Identity check or database unavailable |
@@ -126,12 +126,16 @@ ordered by alias.
 409 when another alias already has `name`.
 
 **Renaming.** Changing `name` points the subscription at a different Vault
-path at once. Copy its `oauth_token` to the new path before, or together
-with, the rename; otherwise requests through it fail until the secret exists:
+path. Each replica caches a key's resolved subscription name for 30 seconds,
+or up to 5 minutes 30 seconds while the database cannot answer (see
+[Revocation delay](#revocation-delay)), so keys keep reading the old path for
+that long. Copy its `oauth_token` to the new path before the rename, and wait
+out that window before deleting the old secret:
 
 ```bash
 vault kv put kv/service/ccproxy/subscriptions/new@example.com oauth_token=<setup-token>
 ccproxy admin subscription put team-a -f sub.json   # {"name": "new@example.com"}
+# wait at least 30 seconds, longer if the database was unavailable
 vault kv delete kv/service/ccproxy/subscriptions/old@example.com
 ```
 
@@ -181,7 +185,8 @@ A role with no bindings admits nobody. `GET /ccproxy/v1/roles` returns
 
 ### DELETE /ccproxy/v1/roles/{name}
 
-204. Deletes every key issued under the role with it.
+204. Deletes every key issued under the role with it, subject to the
+[revocation delay](#revocation-delay).
 
 ## Keys
 
@@ -192,13 +197,26 @@ A role with no bindings admits nobody. `GET /ccproxy/v1/roles` returns
 | `id` | string | UUID |
 | `role` | string | |
 | `subject` | string | Caller's Vault entity ID |
-| `client_name` | string | |
+| `client_name` | string | Caller's `<namespace>/<serviceaccount>`; empty when the token carries no service account |
 | `issued_at`, `expires_at` | time | |
 | `revoked_at` | time or `null` | |
 | `revoked_reason` | string | Empty unless revoked; `admin` via this API, `max_keys_per_client` when displaced |
 | `last_used_at` | time or `null` | Written by each replica about once a minute |
 
 Key material and hashes are never returned.
+
+Revoked and expired keys are deleted
+[`KEY_RETENTION`](../README.md#configuration) (default `720h`) after they
+expire or are revoked; after that `GET /ccproxy/v1/keys` no longer lists them
+and `DELETE /ccproxy/v1/keys/{id}` returns 404.
+
+### Revocation delay
+
+`DELETE /ccproxy/v1/keys/{id}`, `POST /ccproxy/v1/keys/revoke` and
+`DELETE /ccproxy/v1/roles/{name}` take effect on each replica within 30
+seconds, the life of its cached key. While the database cannot answer, a
+cached key keeps working for 30 seconds plus a 5-minute stale grace, so up
+to 5 minutes 30 seconds; see the [README](../README.md#keys).
 
 ### GET /ccproxy/v1/keys
 
@@ -222,13 +240,13 @@ the filter.
 
 Revokes one key and returns its `Key`. Revoking a revoked key returns 200
 with its original `revoked_at` and `revoked_reason`. An unknown or non-UUID
-id is a 404. Replicas may keep accepting the key for up to 30 seconds from
-their cache.
+id is a 404. See [Revocation delay](#revocation-delay).
 
 ### POST /ccproxy/v1/keys/revoke
 
 Revokes every unrevoked key matching all the given fields, expired ones
-included. At least one field is required.
+included. At least one field is required. See
+[Revocation delay](#revocation-delay).
 
 | Field | Type | Notes |
 |---|---|---|
@@ -268,7 +286,7 @@ table.
 | `subscription list` / `get <alias>` / `delete <alias>` | subscriptions |
 | `subscription put <alias> (--name N [--enabled=false] [--token-expires-at T] \| -f FILE)` | `PUT` subscription |
 | `role list` / `get <name>` / `delete <name>` | roles |
-| `role put <name> (--ttl D --max-ttl D [flags] \| -f FILE)` | `PUT` role |
+| `role put <name> (--ttl D --max-ttl D [--subscriptions A,B] [--max-keys-per-client N] [--bound-service-accounts NS/SA,...] [--bound-groups G,...] [--bound-entities ID,...] \| -f FILE)` | `PUT` role |
 | `key list [--role R] [--subject S] [--active=true\|false] [--limit N]` | `GET` keys |
 | `key revoke <id>` | `DELETE` key |
 | `key revoke-all [--role R] [--subject S]` | bulk revoke; needs one of them |

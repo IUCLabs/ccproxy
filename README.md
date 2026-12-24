@@ -184,15 +184,15 @@ keys with a Vault identity token whose `aud` is `OIDC_ADMIN_AUDIENCE`. See
 
 ```bash
 export CCPROXY_ENDPOINT=https://ccproxy.example.com
-vault read -field=token identity/oidc/token/<oidc-role> | ccproxy admin --token-file - role list
+vault read -field=token identity/oidc/token/<admin-oidc-role> | ccproxy admin --token-file - role list
 ccproxy admin subscription put team-a -f sub.json   # {"name": "user@example.com"}
 ccproxy admin role put agents --subscriptions team-a --ttl 24h --max-ttl 720h --bound-groups admins
 ccproxy admin key list --role agents --active
 ccproxy admin key revoke-all --subject <entity-id>
 ```
 
-`<oidc-role>` is the Vault identity token role the operator provisions for
-the admin audience.
+`<admin-oidc-role>` is the Vault identity token role the operator provisions
+for the admin audience.
 
 ### Vault
 
