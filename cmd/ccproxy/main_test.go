@@ -106,8 +106,25 @@ func TestServeReportsAddressInUse(t *testing.T) {
 }
 
 func TestSecondSignalKillsDrainingServer(t *testing.T) {
+	const key = "sk-ccp-example"
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		arrived <- struct{}{}
+		<-release
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	sum := sha256.Sum256([]byte(key))
+	dev := filepath.Join(t.TempDir(), "dev.json")
+	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com","oauth_token":"sk-ant-oat01-example"},"key_sha256":["`+hex.EncodeToString(sum[:])+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "serve")
-	cmd.Env = append(os.Environ(), runMainEnv+"=1", "LISTEN_ADDR=127.0.0.1:0")
+	cmd.Env = append(os.Environ(), runMainEnv+"=1", "LISTEN_ADDR=127.0.0.1:0", "UPSTREAM_URL="+upstream.URL,
+		"DEV_CONFIG_FILE="+dev, "VAULT_ADDR=", "DB_HOST=", "OIDC_ISSUER_URL=")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -124,23 +141,20 @@ func TestSecondSignalKillsDrainingServer(t *testing.T) {
 		t.Fatalf("startup log %q: %v", line, err)
 	}
 
-	// a request whose body never arrives holds the drain open
+	// a request stuck upstream holds the drain open
 	held, err := net.Dial("tcp", started.Addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = held.Close() }()
-	if _, err := io.WriteString(held, "GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n"); err != nil {
+	if _, err := io.WriteString(held, "GET /v1/models HTTP/1.1\r\nHost: x\r\nX-Api-Key: "+key+"\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	// connections are accepted in order, so this reply proves held was accepted
-	resp, err := http.Get("http://" + started.Addr + "/readyz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("readyz without a key source = %d, want 503", resp.StatusCode)
+	// net/http drops a request it finishes reading after shutdown starts, so wait until held is in its handler
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("held request did not reach upstream within 10s")
 	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
