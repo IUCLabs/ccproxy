@@ -1,5 +1,6 @@
-// Package admin serves the admin API: CRUD over subscriptions and roles for
-// callers holding a Vault identity token issued for the admin audience.
+// Package admin serves the admin API: CRUD over subscriptions and roles, and
+// listing and revoking keys, for callers holding a Vault identity token issued
+// for the admin audience.
 // Subscription names may be emails, so they never appear in logs or errors.
 package admin
 
@@ -11,6 +12,8 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +25,12 @@ import (
 
 // MaxBodyBytes bounds a request body.
 const MaxBodyBytes = 64 << 10
+
+// DefaultKeyLimit and MaxKeyLimit bound GET /ccproxy/v1/keys.
+const (
+	DefaultKeyLimit = 1000
+	MaxKeyLimit     = 5000
+)
 
 // DefaultStoreTimeout bounds the store calls of one request.
 const DefaultStoreTimeout = 5 * time.Second
@@ -41,7 +50,17 @@ type Store interface {
 	GetRole(ctx context.Context, name string) (store.Role, error)
 	ListRoles(ctx context.Context) ([]store.Role, error)
 	DeleteRole(ctx context.Context, name string) error
+	ListKeys(ctx context.Context, f store.KeyFilter) ([]store.Key, error)
+	RevokeKey(ctx context.Context, id, reason string) (store.Key, bool, error)
+	RevokeKeys(ctx context.Context, f store.KeyFilter, reason string) (int64, error)
 }
+
+const roleNameRule = "role name must be 1-63 characters of a-z, 0-9, '_' or '-', starting with a letter or digit"
+
+const subjectRule = "subject must be 1-128 characters of A-Z, a-z, 0-9, '.', '_', ':' or '-'"
+
+// RevokedAdmin is the revoked_reason of keys revoked through this API.
+const RevokedAdmin = "admin"
 
 // Options tune the handler. Zero fields take the defaults.
 type Options struct {
@@ -80,6 +99,16 @@ func New(v Verifier, s Store, log *slog.Logger, opts Options) http.Handler {
 		http.MethodPut:    h.putRole,
 		http.MethodDelete: h.deleteRole,
 	}))
+	// POST /ccproxy/v1/keys is the key exchange, served outside this handler.
+	mux.HandleFunc("/ccproxy/v1/keys", methods(map[string]http.HandlerFunc{
+		http.MethodGet: h.listKeys,
+	}))
+	mux.HandleFunc("/ccproxy/v1/keys/{id}", methods(map[string]http.HandlerFunc{
+		http.MethodDelete: h.revokeKey,
+	}))
+	mux.HandleFunc("/ccproxy/v1/keys/revoke", methods(map[string]http.HandlerFunc{
+		http.MethodPost: h.revokeKeys,
+	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		proxy.WriteError(w, http.StatusNotFound, "not_found_error", "not found")
 	})
@@ -89,7 +118,7 @@ func New(v Verifier, s Store, log *slog.Logger, opts Options) http.Handler {
 // methods dispatches on the request method, answering others with a JSON 405.
 func methods(m map[string]http.HandlerFunc) http.HandlerFunc {
 	allow := make([]string, 0, len(m))
-	for _, k := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+	for _, k := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
 		if m[k] != nil {
 			allow = append(allow, k)
 		}
@@ -311,6 +340,120 @@ func (h *handler) deleteRole(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *handler) listKeys(w http.ResponseWriter, r *http.Request) {
+	f, ok := keyFilter(w, r)
+	if !ok {
+		return
+	}
+	limit := f.Limit
+	f.Limit++
+	ctx, cancel := h.storeCtx(r)
+	defer cancel()
+	keys, err := h.store.ListKeys(ctx, f)
+	if err != nil {
+		h.storeError(w, err, "key")
+		return
+	}
+	out := adminapi.KeyList{Keys: make([]adminapi.Key, 0, min(len(keys), limit))}
+	if len(keys) > limit {
+		keys, out.Truncated = keys[:limit], true
+	}
+	for _, k := range keys {
+		out.Keys = append(out.Keys, keyOut(k))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// keyFilter parses the list query. Errors never echo a value.
+func keyFilter(w http.ResponseWriter, r *http.Request) (store.KeyFilter, bool) {
+	f := store.KeyFilter{Limit: DefaultKeyLimit}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		badRequest(w, "query string is malformed")
+		return f, false
+	}
+	for name, vals := range q {
+		if len(vals) != 1 {
+			badRequest(w, "query parameters may appear at most once")
+			return f, false
+		}
+		v := vals[0]
+		switch name {
+		case "role":
+			if v != "" && store.ValidateRoleName(v) != nil {
+				badRequest(w, roleNameRule)
+				return f, false
+			}
+			f.Role = v
+		case "subject":
+			if v != "" && store.ValidateSubject(v) != nil {
+				badRequest(w, subjectRule)
+				return f, false
+			}
+			f.Subject = v
+		case "active":
+			if v != "true" && v != "false" {
+				badRequest(w, "active must be true or false")
+				return f, false
+			}
+			f.Active = new(v == "true")
+		case "limit":
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > MaxKeyLimit {
+				badRequest(w, "limit must be an integer from 1 to "+strconv.Itoa(MaxKeyLimit))
+				return f, false
+			}
+			f.Limit = n
+		default:
+			badRequest(w, "query parameters are role, subject, active and limit")
+			return f, false
+		}
+	}
+	return f, true
+}
+
+func (h *handler) revokeKey(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := h.storeCtx(r)
+	defer cancel()
+	k, changed, err := h.store.RevokeKey(ctx, r.PathValue("id"), RevokedAdmin)
+	if err != nil {
+		h.storeError(w, err, "key")
+		return
+	}
+	if changed {
+		h.log.Info("admin action", "action", "key.revoke", "identity", callerOf(r), "key_id", k.ID, "role", k.Role)
+	}
+	writeJSON(w, http.StatusOK, keyOut(k))
+}
+
+func (h *handler) revokeKeys(w http.ResponseWriter, r *http.Request) {
+	var req adminapi.RevokeKeysRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Role == "" && req.Subject == "" {
+		badRequest(w, "role or subject is required")
+		return
+	}
+	if req.Role != "" && store.ValidateRoleName(req.Role) != nil {
+		badRequest(w, roleNameRule)
+		return
+	}
+	if req.Subject != "" && store.ValidateSubject(req.Subject) != nil {
+		badRequest(w, subjectRule)
+		return
+	}
+	ctx, cancel := h.storeCtx(r)
+	defer cancel()
+	n, err := h.store.RevokeKeys(ctx, store.KeyFilter{Role: req.Role, Subject: req.Subject}, RevokedAdmin)
+	if err != nil {
+		h.storeError(w, err, "key")
+		return
+	}
+	h.log.Info("admin action", "action", "keys.revoke", "identity", callerOf(r), "role", req.Role, "subject", req.Subject, "count", n)
+	writeJSON(w, http.StatusOK, adminapi.RevokeKeysResponse{Revoked: n})
+}
+
 func pathAlias(w http.ResponseWriter, r *http.Request) (string, bool) {
 	alias := r.PathValue("alias")
 	if store.ValidateAlias(alias) != nil {
@@ -323,7 +466,7 @@ func pathAlias(w http.ResponseWriter, r *http.Request) (string, bool) {
 func pathRole(w http.ResponseWriter, r *http.Request) (string, bool) {
 	name := r.PathValue("name")
 	if store.ValidateRoleName(name) != nil {
-		badRequest(w, "role name must be 1-63 characters of a-z, 0-9, '_' or '-', starting with a letter or digit")
+		badRequest(w, roleNameRule)
 		return "", false
 	}
 	return name, true
@@ -429,6 +572,20 @@ func roleOut(r store.Role) adminapi.Role {
 		BoundEntities:        nonNil(r.BoundEntities),
 		CreatedAt:            r.CreatedAt,
 		UpdatedAt:            r.UpdatedAt,
+	}
+}
+
+func keyOut(k store.Key) adminapi.Key {
+	return adminapi.Key{
+		ID:            k.ID,
+		Role:          k.Role,
+		Subject:       k.Subject,
+		ClientName:    k.ClientName,
+		IssuedAt:      k.IssuedAt,
+		ExpiresAt:     k.ExpiresAt,
+		RevokedAt:     k.RevokedAt,
+		RevokedReason: k.RevokedReason,
+		LastUsedAt:    k.LastUsedAt,
 	}
 }
 

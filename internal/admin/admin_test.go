@@ -54,9 +54,12 @@ type memStore struct {
 	mu    sync.Mutex
 	subs  map[string]store.Subscription
 	roles map[string]store.Role
-	err   error
-	calls int
-	clock int
+	keys  []store.Key
+	// filters records each ListKeys and RevokeKeys filter.
+	filters []store.KeyFilter
+	err     error
+	calls   int
+	clock   int
 }
 
 func newMemStore() *memStore {
@@ -560,6 +563,9 @@ func TestStoreErrorStatuses(t *testing.T) {
 			{"GET", "/ccproxy/v1/roles/agents", ""},
 			{"PUT", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60,"max_ttl_seconds":60}`},
 			{"DELETE", "/ccproxy/v1/roles/agents", ""},
+			{"GET", "/ccproxy/v1/keys", ""},
+			{"DELETE", "/ccproxy/v1/keys/" + keyA, ""},
+			{"POST", "/ccproxy/v1/keys/revoke", `{"subject":"entity-1"}`},
 		} {
 			t.Run(fmt.Sprintf("%v/%s %s", tc.err, req.method, req.path), func(t *testing.T) {
 				e := newEnv(t)
@@ -624,6 +630,9 @@ func TestAuthentication(t *testing.T) {
 			{"DELETE", "/ccproxy/v1/subscriptions/user%40example.com", ""},
 			{"PUT", "/ccproxy/v1/roles/agents", `{"ttl_seconds":60,"max_ttl_seconds":60}`},
 			{"DELETE", "/ccproxy/v1/roles/agents", ""},
+			{"GET", "/ccproxy/v1/keys", ""},
+			{"DELETE", "/ccproxy/v1/keys/" + keyA, ""},
+			{"POST", "/ccproxy/v1/keys/revoke", `{"role":"agents"}`},
 			{"GET", "/ccproxy/v1/unknown", ""},
 		} {
 			t.Run(tc.name+"/"+req.method+" "+req.path, func(t *testing.T) {
@@ -733,7 +742,7 @@ func TestAuditLog(t *testing.T) {
 
 func TestRouting(t *testing.T) {
 	e := newEnv(t)
-	for _, path := range []string{"/", "/ccproxy/v1/keys", "/ccproxy/v1/subscriptions/", "/ccproxy/v1/subscriptions/a/b", "/ccproxy/v1/roles/a/b"} {
+	for _, path := range []string{"/", "/ccproxy/v1/keys/", "/ccproxy/v1/keys/a/b", "/ccproxy/v1/subscriptions/", "/ccproxy/v1/subscriptions/a/b", "/ccproxy/v1/roles/a/b"} {
 		expectError(t, e.do("GET", path, ""), 404, "not_found_error")
 	}
 	rec := e.do("POST", "/ccproxy/v1/subscriptions", "{}")

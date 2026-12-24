@@ -63,6 +63,39 @@ type RoleList struct {
 	Roles []Role `json:"roles"`
 }
 
+// Key is an issued key's record. Key material and hashes are never exposed.
+// RevokedReason is empty unless the key is revoked.
+type Key struct {
+	ID            string     `json:"id"`
+	Role          string     `json:"role"`
+	Subject       string     `json:"subject"`
+	ClientName    string     `json:"client_name"`
+	IssuedAt      time.Time  `json:"issued_at"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	RevokedAt     *time.Time `json:"revoked_at"`
+	RevokedReason string     `json:"revoked_reason"`
+	LastUsedAt    *time.Time `json:"last_used_at"`
+}
+
+// KeyList is the body of GET /ccproxy/v1/keys, newest first. Truncated is
+// set when more keys matched than the limit.
+type KeyList struct {
+	Keys      []Key `json:"keys"`
+	Truncated bool  `json:"truncated"`
+}
+
+// RevokeKeysRequest is the body of POST /ccproxy/v1/keys/revoke. At least one
+// field must be set.
+type RevokeKeysRequest struct {
+	Role    string `json:"role,omitempty"`
+	Subject string `json:"subject,omitempty"`
+}
+
+// RevokeKeysResponse is the body answering POST /ccproxy/v1/keys/revoke.
+type RevokeKeysResponse struct {
+	Revoked int64 `json:"revoked"`
+}
+
 // Error is the body of every error response.
 type Error struct {
 	Type  string      `json:"type"`

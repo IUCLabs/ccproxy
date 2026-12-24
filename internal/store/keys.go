@@ -20,6 +20,17 @@ const RevokedMaxKeysPerClient = "max_keys_per_client"
 
 var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+var subjectRE = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+// ValidateSubject checks a subject filter without echoing it in the error,
+// since a caller may pass an email by mistake.
+func ValidateSubject(subject string) error {
+	if !subjectRE.MatchString(subject) {
+		return invalidf("subject must match %s", subjectRE)
+	}
+	return nil
+}
+
 // Key is an issued key's record. The hash is write-only: no read returns it.
 type Key struct {
 	ID            string
@@ -74,8 +85,12 @@ func (n NewKey) Validate() error {
 type KeyFilter struct {
 	Role    string
 	Subject string
-	// Active limits the result to keys neither revoked nor expired.
-	Active bool
+	// Active, when set, keeps only active keys (true) or only revoked or
+	// expired ones (false). RevokeKeys ignores it.
+	Active *bool
+	// Limit caps how many keys ListKeys returns; 0 means no cap. RevokeKeys
+	// ignores it.
+	Limit int
 }
 
 const keyColumns = `id::text, role, subject, client_name, issued_at, expires_at,
@@ -157,11 +172,19 @@ func (s *Store) GetKey(ctx context.Context, id string) (Key, error) {
 
 // ListKeys returns the keys matching f, newest first.
 func (s *Store) ListKeys(ctx context.Context, f KeyFilter) ([]Key, error) {
+	if f.Limit < 0 {
+		return nil, invalidf("limit must not be negative")
+	}
+	var limit *int
+	if f.Limit > 0 {
+		limit = &f.Limit
+	}
 	rows, err := s.pool.Query(ctx, `SELECT `+keyColumns+` FROM keys
 WHERE ($1::text = '' OR role = $1)
   AND ($2::text = '' OR subject = $2)
-  AND (NOT $3::boolean OR (revoked_at IS NULL AND expires_at > now()))
-ORDER BY issued_at DESC, id DESC`, f.Role, f.Subject, f.Active)
+  AND ($3::boolean IS NULL OR $3 = (revoked_at IS NULL AND expires_at > now()))
+ORDER BY issued_at DESC, id DESC
+LIMIT $4::int`, f.Role, f.Subject, f.Active, limit)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -177,23 +200,33 @@ ORDER BY issued_at DESC, id DESC`, f.Role, f.Subject, f.Active)
 	return out, mapErr(rows.Err())
 }
 
-// RevokeKey revokes one key. Revoking an already revoked key keeps its
-// original time and reason.
-func (s *Store) RevokeKey(ctx context.Context, id, reason string) (Key, error) {
+// RevokeKey revokes one key and reports whether it was unrevoked before.
+// Revoking an already revoked key keeps its original time and reason.
+func (s *Store) RevokeKey(ctx context.Context, id, reason string) (Key, bool, error) {
 	if !uuidRE.MatchString(id) {
-		return Key{}, ErrNotFound
+		return Key{}, false, ErrNotFound
 	}
-	k, err := scanKey(s.pool.QueryRow(ctx, `
+	var k Key
+	var changed bool
+	err := s.pool.QueryRow(ctx, `
+WITH old AS (
+    SELECT id AS old_id, revoked_at IS NULL AS was_unrevoked
+    FROM keys WHERE id = $1::text::uuid
+    FOR UPDATE
+)
 UPDATE keys SET
     revoked_at = COALESCE(revoked_at, now()),
     revoked_reason = CASE WHEN revoked_at IS NULL THEN $2::text ELSE revoked_reason END
-WHERE id = $1::text::uuid
-RETURNING `+keyColumns, id, reason))
-	return k, mapErr(err)
+FROM old
+WHERE id = old.old_id
+RETURNING `+keyColumns+`, old.was_unrevoked`, id, reason).Scan(&k.ID, &k.Role, &k.Subject, &k.ClientName,
+		&k.IssuedAt, &k.ExpiresAt, &k.RevokedAt, &k.RevokedReason, &k.LastUsedAt, &changed)
+	return k, changed, mapErr(err)
 }
 
 // RevokeKeys revokes every unrevoked key matching f's role and subject and
-// returns how many it revoked. At least one of them must be set.
+// returns how many it revoked. At least one of them must be set; Active and
+// Limit are ignored.
 func (s *Store) RevokeKeys(ctx context.Context, f KeyFilter, reason string) (int64, error) {
 	if f.Role == "" && f.Subject == "" {
 		return 0, invalidf("bulk revoke needs a role or a subject")
