@@ -743,7 +743,7 @@ func TestAuditLog(t *testing.T) {
 func TestRouting(t *testing.T) {
 	e := newEnv(t)
 	for _, path := range []string{"/", "/ccproxy/v1/keys/", "/ccproxy/v1/keys/a/b", "/ccproxy/v1/subscriptions/", "/ccproxy/v1/subscriptions/a/b", "/ccproxy/v1/roles/a/b"} {
-		expectError(t, e.do("GET", path, ""), 404, "not_found_error")
+		expectError(t, e.do("GET", path, ""), 404, "route_not_found_error")
 	}
 	rec := e.do("POST", "/ccproxy/v1/subscriptions", "{}")
 	expectError(t, rec, 405, "invalid_request_error")
