@@ -374,8 +374,8 @@ func (o *dbOpener) current() (dbStore, error) {
 
 // withStore calls f on the open store. A call that fails, other than with a
 // store sentinel, on a store swapped out meanwhile, and so maybe closed, is
-// retried once on the new one. An
-// auth failure on the open store signals Run to reopen it.
+// retried once on the new one. An auth failure on the open store signals Run
+// to reopen it.
 func withStore[T any](o *dbOpener, f func(dbStore) (T, error)) (T, error) {
 	s, err := o.current()
 	if err != nil {
