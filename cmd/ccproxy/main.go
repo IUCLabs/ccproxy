@@ -105,6 +105,10 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			adminHandler, err := newAdminHandler(cfg, db, log)
+			if err != nil {
+				return err
+			}
 			hasKeySource := cfg.DevConfigFile != "" || db != nil
 			ready := readiness(hasKeySource, vaultReady, dbReady)
 			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log)
@@ -120,7 +124,7 @@ func newServeCmd() *cobra.Command {
 			if !hasKeySource {
 				log.Warn("neither DB_HOST nor DEV_CONFIG_FILE set; every API request will be rejected")
 			}
-			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready, Keys: keysHandler}
+			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready, Keys: keysHandler, Admin: adminHandler}
 			return runServe(cmd.Context(), vc, db, func(ctx context.Context) error {
 				if db != nil {
 					// deferred, so both stop after the server drains and before the store closes
