@@ -26,16 +26,7 @@ make build
 | `POST /v1/messages/count_tokens` | Proxied to the upstream |
 | `GET /v1/models` | Proxied to the upstream |
 | `POST /ccproxy/v1/keys` | Issues a key; only with `OIDC_ISSUER_URL` set, otherwise 404 |
-| `GET /ccproxy/v1/subscriptions` | Admin: lists subscriptions |
-| `GET`/`PUT`/`DELETE /ccproxy/v1/subscriptions/{alias}` | Admin: reads, creates or updates, or deletes a subscription |
-| `GET /ccproxy/v1/roles` | Admin: lists roles |
-| `GET`/`PUT`/`DELETE /ccproxy/v1/roles/{name}` | Admin: reads, creates or updates, or deletes a role |
-| `GET /ccproxy/v1/keys` | Admin: lists keys |
-| `DELETE /ccproxy/v1/keys/{id}` | Admin: revokes a key |
-| `POST /ccproxy/v1/keys/revoke` | Admin: revokes the keys matching a filter |
-
-Admin routes are served only with `OIDC_ISSUER_URL` set, otherwise 404, and
-need a Vault identity token whose `aud` is `OIDC_ADMIN_AUDIENCE`.
+| `/ccproxy/v1/...` | [Admin API](docs/api.md): subscriptions, roles and keys; only with `OIDC_ISSUER_URL` set, otherwise 404 |
 
 The virtual key is read from `x-api-key` or `Authorization: Bearer`. An unknown
 key gets a 401 and is never forwarded. Upstream, ccproxy removes both headers,
@@ -44,7 +35,9 @@ client's `anthropic-beta` flags. Everything else, including streamed events and
 error responses, passes through unchanged. Bodies and credentials are never
 logged.
 
-Every other path returns 404. `/readyz` returns 503 while neither `DB_HOST`
+Every other path returns 404. With `OIDC_ISSUER_URL` set, an unknown
+`/ccproxy/v1/` path is checked for an admin identity token first, so it
+answers 401 without one and 404 with one. `/readyz` returns 503 while neither `DB_HOST`
 nor `DEV_CONFIG_FILE` is set, until the first Vault login succeeds when Vault is configured, or
 until the database has first been opened when `DB_HOST` is set. A database that
 stops answering pings after that does not make the replica unready, so during
@@ -151,9 +144,12 @@ token whose `aud` is `OIDC_AUDIENCE`:
 
 ```bash
 curl -X POST https://ccproxy.example.com/ccproxy/v1/keys \
-  -H "Authorization: Bearer $(vault read -field=token identity/oidc/token/ccproxy)" \
+  -H "Authorization: Bearer $(vault read -field=token identity/oidc/token/<oidc-role>)" \
   -d '{"role":"agents","ttl":"24h"}'
 ```
+
+`<oidc-role>` is the Vault identity token role the operator provisions for
+`OIDC_AUDIENCE`.
 
 `ttl` is optional, a Go duration of at least `1s`; without it the key lives
 for the role's `ttl`, and a longer one is cut to the role's `max_ttl`. The
@@ -180,27 +176,23 @@ never logged:
 
 Errors use the same JSON shape as the proxied API's.
 
-### Admin CLI
+### Admin API
 
-`ccproxy admin` manages subscriptions, roles and keys through the admin API.
-The endpoint comes from `--endpoint` or `CCPROXY_ENDPOINT`; the Vault identity
-token from `CCPROXY_TOKEN` or `--token-file` (`-` reads stdin). There is no
-`--token` flag, so the token stays out of the process list. Output is a table,
-or JSON with `-o json`.
+The admin API and the `ccproxy admin` CLI manage subscriptions, roles and
+keys with a Vault identity token whose `aud` is `OIDC_ADMIN_AUDIENCE`. See
+[docs/api.md](docs/api.md) for every endpoint, field and status code.
 
 ```bash
 export CCPROXY_ENDPOINT=https://ccproxy.example.com
-vault read -field=token identity/oidc/token/ccproxy-admin | ccproxy admin --token-file - role list
+vault read -field=token identity/oidc/token/<admin-oidc-role> | ccproxy admin --token-file - role list
 ccproxy admin subscription put team-a -f sub.json   # {"name": "user@example.com"}
 ccproxy admin role put agents --subscriptions team-a --ttl 24h --max-ttl 720h --bound-groups admins
 ccproxy admin key list --role agents --active
 ccproxy admin key revoke-all --subject <entity-id>
 ```
 
-Subscription names may be emails: `subscription put -f file.json` keeps the
-name off argv and out of shell history, where `--name` would not. Role TTLs
-take Go durations in whole seconds. `key revoke-all` refuses to run without
-`--role` or `--subject`.
+`<admin-oidc-role>` is the Vault identity token role the operator provisions
+for the admin audience.
 
 ### Vault
 
