@@ -125,9 +125,15 @@ type redactingStore struct {
 	creds vault.Credentials
 }
 
+// isStoreSentinel reports a store sentinel, which carries no driver text and
+// is a verdict on the request rather than a database failure.
+func isStoreSentinel(err error) bool {
+	return errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalid) ||
+		errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrInUse)
+}
+
 func (s redactingStore) redact(err error) error {
-	// the store's sentinels carry no driver text and callers match on them
-	if err == nil || errors.Is(err, store.ErrNotFound) {
+	if err == nil || isStoreSentinel(err) {
 		return err
 	}
 	return redactErr(err, s.creds.Password())
@@ -366,8 +372,9 @@ func (o *dbOpener) current() (dbStore, error) {
 	return o.store, nil
 }
 
-// withStore calls f on the open store. A call that fails on a store swapped
-// out meanwhile, and so maybe closed, is retried once on the new one. An
+// withStore calls f on the open store. A call that fails, other than with a
+// store sentinel, on a store swapped out meanwhile, and so maybe closed, is
+// retried once on the new one. An
 // auth failure on the open store signals Run to reopen it.
 func withStore[T any](o *dbOpener, f func(dbStore) (T, error)) (T, error) {
 	s, err := o.current()
@@ -376,7 +383,7 @@ func withStore[T any](o *dbOpener, f func(dbStore) (T, error)) (T, error) {
 		return zero, err
 	}
 	v, err := f(s)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err != nil && !isStoreSentinel(err) {
 		if cur, cerr := o.current(); cerr == nil && cur != s {
 			s = cur
 			v, err = f(s)
