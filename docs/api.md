@@ -30,7 +30,8 @@ curl -H "Authorization: Bearer $CCPROXY_TOKEN" https://ccproxy.example.com/ccpro
 ```
 
 The token is checked before routing and before the body is read, so any
-`/ccproxy/v1/` path, known or not, answers:
+`/ccproxy/v1/` path, known or not, except the `POST /ccproxy/v1/keys` key
+exchange, answers:
 
 | Status | `error.type` | When |
 |---|---|---|
@@ -103,7 +104,7 @@ roles list. Its `name` is mutable and is the Vault KV key of its setup-token:
 |---|---|---|
 | `alias` | string | Immutable |
 | `name` | string | Vault KV key; may be an email |
-| `enabled` | bool | A disabled subscription is skipped when picking one for a role |
+| `enabled` | bool | A disabled subscription is skipped when picking one for a role; existing keys follow a change within the [propagation delay](#propagation-delay) |
 | `token_expires_at` | time or `null` | When the setup-token expires; informational |
 | `created_at`, `updated_at` | time | |
 
@@ -128,13 +129,18 @@ ordered by alias.
 **Renaming.** Changing `name` points the subscription at a different Vault
 path. Each replica caches a key's resolved subscription name for 30 seconds,
 or up to 5 minutes 30 seconds while the database cannot answer (see
-[Revocation delay](#revocation-delay)), so keys keep reading the old path for
+[Propagation delay](#propagation-delay)), so keys keep reading the old path for
 that long. Copy its `oauth_token` to the new path before the rename, and wait
-out that window before deleting the old secret:
+out that window before deleting the old secret. The `PUT` is a full replace:
+resend `enabled` and `token_expires_at`, or a disabled subscription is
+re-enabled and its expiry cleared. The paths below assume the default
+`VAULT_KV_MOUNT` (`kv`) and `VAULT_SUBSCRIPTIONS_PATH`
+(`service/ccproxy/subscriptions`).
 
 ```bash
 vault kv put kv/service/ccproxy/subscriptions/new@example.com oauth_token=<setup-token>
-ccproxy admin subscription put team-a -f sub.json   # {"name": "new@example.com"}
+ccproxy admin subscription put team-a -f sub.json
+# sub.json: {"name": "new@example.com", "enabled": true, "token_expires_at": "2027-01-31T00:00:00Z"}
 # wait at least 30 seconds, longer if the database was unavailable
 vault kv delete kv/service/ccproxy/subscriptions/old@example.com
 ```
@@ -169,7 +175,7 @@ A role with no bindings admits nobody. `GET /ccproxy/v1/roles` returns
 | `name` | string | no | If set, must equal the path |
 | `ttl_seconds` | integer | yes | At least 1 |
 | `max_ttl_seconds` | integer | yes | At least `ttl_seconds` |
-| `subscriptions` | string[] | no | Each alias must exist; no duplicates |
+| `subscriptions` | string[] | no | Each alias must exist; no duplicates. Existing keys follow a change within the [propagation delay](#propagation-delay) |
 | `max_keys_per_client` | integer | no | 0 to 2147483647; omitted is 0 |
 | `bound_service_accounts`, `bound_groups`, `bound_entities` | string[] | no | No empty entries; omitted is empty |
 
@@ -183,10 +189,16 @@ A role with no bindings admits nobody. `GET /ccproxy/v1/roles` returns
 }
 ```
 
+Changes to the bindings, `ttl_seconds`, `max_ttl_seconds` and
+`max_keys_per_client` apply only to new key exchanges: existing keys keep
+working until they expire. To cut them off, revoke them with
+[`POST /ccproxy/v1/keys/revoke`](#post-ccproxyv1keysrevoke) by `role` or
+`subject`.
+
 ### DELETE /ccproxy/v1/roles/{name}
 
 204. Deletes every key issued under the role with it, subject to the
-[revocation delay](#revocation-delay).
+[propagation delay](#propagation-delay).
 
 ## Keys
 
@@ -205,18 +217,26 @@ A role with no bindings admits nobody. `GET /ccproxy/v1/roles` returns
 
 Key material and hashes are never returned.
 
-Revoked and expired keys are deleted
-[`KEY_RETENTION`](../README.md#configuration) (default `720h`) after they
-expire or are revoked; after that `GET /ccproxy/v1/keys` no longer lists them
-and `DELETE /ccproxy/v1/keys/{id}` returns 404.
+Revoked and expired keys are deleted by the first purge run after
+[`KEY_RETENTION`](../README.md#configuration) (default `720h`) has passed
+since they expired or were revoked; purges run every `KEY_REAPER_INTERVAL`
+(default `1h`). After that `GET /ccproxy/v1/keys` no longer lists them and
+`DELETE /ccproxy/v1/keys/{id}` returns 404.
 
-### Revocation delay
+### Propagation delay
 
-`DELETE /ccproxy/v1/keys/{id}`, `POST /ccproxy/v1/keys/revoke` and
-`DELETE /ccproxy/v1/roles/{name}` take effect on each replica within 30
-seconds, the life of its cached key. While the database cannot answer, a
-cached key keeps working for 30 seconds plus a 5-minute stale grace, so up
-to 5 minutes 30 seconds; see the [README](../README.md#keys).
+These changes reach existing keys on each replica within 30 seconds, the
+life of its cached key:
+
+- `DELETE /ccproxy/v1/keys/{id}` and `POST /ccproxy/v1/keys/revoke`
+- `DELETE /ccproxy/v1/roles/{name}`
+- `PUT /ccproxy/v1/roles/{name}` with a changed `subscriptions` list
+- `PUT /ccproxy/v1/subscriptions/{alias}` with `enabled: false`, or with a
+  new `name`
+
+While the database cannot answer, a replica keeps serving a cached key as it
+was for 30 seconds plus a 5-minute stale grace, so up to 5 minutes 30
+seconds; see the [README](../README.md#keys).
 
 ### GET /ccproxy/v1/keys
 
@@ -240,13 +260,13 @@ the filter.
 
 Revokes one key and returns its `Key`. Revoking a revoked key returns 200
 with its original `revoked_at` and `revoked_reason`. An unknown or non-UUID
-id is a 404. See [Revocation delay](#revocation-delay).
+id is a 404. See [Propagation delay](#propagation-delay).
 
 ### POST /ccproxy/v1/keys/revoke
 
 Revokes every unrevoked key matching all the given fields, expired ones
 included. At least one field is required. See
-[Revocation delay](#revocation-delay).
+[Propagation delay](#propagation-delay).
 
 | Field | Type | Notes |
 |---|---|---|
