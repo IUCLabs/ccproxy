@@ -247,6 +247,17 @@ type Usage struct {
 	CacheWrite1h  int64
 }
 
+func (u Usage) nonNegative() Usage {
+	return Usage{
+		Input: max(u.Input, 0), Output: max(u.Output, 0), CacheCreation: max(u.CacheCreation, 0),
+		CacheRead: max(u.CacheRead, 0), CacheWrite5m: max(u.CacheWrite5m, 0), CacheWrite1h: max(u.CacheWrite1h, 0),
+	}
+}
+
+func (u Usage) cacheWrites() int64 { return max(u.CacheCreation, u.CacheWrite5m+u.CacheWrite1h) }
+
+func (u Usage) total() int64 { return u.Input + u.Output + u.cacheWrites() + u.CacheRead }
+
 // SetPricing replaces the prices AddTokens estimates cost with.
 func (m *Metrics) SetPricing(p Pricing) {
 	if m != nil {
@@ -264,7 +275,7 @@ func (m *Metrics) AddTokens(role, subscription, model, client string, u Usage) {
 		if c := price.Cost(u); c > 0 {
 			m.cost.WithLabelValues(l...).Add(c)
 		}
-	} else if n := u.Input + u.Output + max(u.CacheCreation, u.CacheWrite5m+u.CacheWrite1h) + u.CacheRead; n > 0 {
+	} else if n := u.nonNegative().total(); n > 0 {
 		m.unpriced.WithLabelValues(l[2]).Add(float64(n))
 	}
 	for _, t := range []struct {

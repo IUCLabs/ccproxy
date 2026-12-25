@@ -65,8 +65,9 @@ func DefaultPricing() Pricing {
 
 // Cost returns the estimated USD cost of u at p.
 func (p Price) Cost(u Usage) float64 {
-	w1h := max(u.CacheWrite1h, 0)
-	total := max(u.CacheCreation, u.CacheWrite5m+w1h)
+	u = u.nonNegative()
+	total := u.cacheWrites()
+	w1h := u.CacheWrite1h
 	w5m := total - w1h
 	r := p.Rates
 	if p.Tier != nil && u.Input+u.CacheRead+total > p.TierAbove {

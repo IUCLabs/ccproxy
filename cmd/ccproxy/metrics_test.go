@@ -150,6 +150,18 @@ func TestDBGaugesWaitForStore(t *testing.T) {
 }
 
 func TestServeExposesMetrics(t *testing.T) {
+	pricing := filepath.Join(t.TempDir(), "pricing.json")
+	if err := os.WriteFile(pricing, []byte(`{"claude-opus-4-5": {"input": 1, "cache_write_5m": 1, "cache_write_1h": 1, "cache_read": 1, "output": 2}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, pricingFile, cost string
+	}{{"default pricing", "", "0.00055"}, {"pricing file", pricing, "5e-05"}} {
+		t.Run(tc.name, func(t *testing.T) { testServeExposesMetrics(t, tc.pricingFile, tc.cost) })
+	}
+}
+
+func testServeExposesMetrics(t *testing.T, pricingFile, cost string) {
 	const key = "sk-ccp-example"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -167,6 +179,7 @@ func TestServeExposesMetrics(t *testing.T) {
 	for k, v := range map[string]string{
 		"LISTEN_ADDR": "127.0.0.1:0", "METRICS_ADDR": "127.0.0.1:0", "UPSTREAM_URL": upstream.URL, "DEV_CONFIG_FILE": dev,
 		"VAULT_ADDR": "", "DB_HOST": "", "OIDC_ISSUER_URL": "",
+		"PRICING_FILE": pricingFile,
 	} {
 		t.Setenv(k, v)
 	}
@@ -194,7 +207,7 @@ func TestServeExposesMetrics(t *testing.T) {
 	wants := []string{
 		`ccproxy_requests_total{class="ok",model="claude-opus-4-5",role="dev",status="200",subscription="dev"} 1`,
 		`ccproxy_tokens_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev",type="output"} 20`,
-		`ccproxy_cost_usd_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev"} 0.00055`,
+		`ccproxy_cost_usd_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev"} ` + cost,
 		`ccproxy_subscription_ratelimit_utilization{subscription="dev",window="7d"} 0.5`,
 	}
 	var body string

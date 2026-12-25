@@ -199,3 +199,97 @@ func TestPricingFileRejected(t *testing.T) {
 		t.Errorf("empty object rejected: %v", err)
 	}
 }
+
+func TestDefaultPricingMatchesPublishedPrices(t *testing.T) {
+	want := map[string]Rates{
+		"claude-fable-5-2":  {8, 10, 16, 0.20, 40},
+		"claude-fable-5-1":  {10, 12.50, 20, 0.25, 50},
+		"claude-fable-5":    {10, 12.50, 20, 1, 50},
+		"claude-opus-5-6":   {4, 5, 8, 0.20, 20},
+		"claude-opus-5-5":   {4, 5, 8, 0.20, 20},
+		"claude-opus-5":     {5, 6.25, 10, 0.50, 25},
+		"claude-opus-4-8":   {5, 6.25, 10, 0.50, 25},
+		"claude-opus-4-7":   {5, 6.25, 10, 0.50, 25},
+		"claude-opus-4-6":   {5, 6.25, 10, 0.50, 25},
+		"claude-opus-4-5":   {5, 6.25, 10, 0.50, 25},
+		"claude-opus-4-1":   {15, 18.75, 30, 1.50, 75},
+		"claude-opus-4":     {15, 18.75, 30, 1.50, 75},
+		"claude-sonnet-5-6": {2, 2.50, 4, 0.10, 10},
+		"claude-sonnet-5-5": {2, 2.50, 4, 0.10, 10},
+		"claude-sonnet-5":   {2, 2.50, 4, 0.20, 10},
+		"claude-sonnet-4-6": {3, 3.75, 6, 0.30, 15},
+		"claude-sonnet-4-5": {3, 3.75, 6, 0.30, 15},
+		"claude-sonnet-4":   {3, 3.75, 6, 0.30, 15},
+		"claude-haiku-5-5":  {0.10, 0.125, 0.20, 0.01, 0.50},
+		"claude-haiku-4-5":  {1, 1.25, 2, 0.10, 5},
+	}
+	got := DefaultPricing()
+	if len(got) != len(want) {
+		t.Errorf("DefaultPricing has %d models, want %d", len(got), len(want))
+	}
+	for model := range got {
+		if _, ok := want[model]; !ok {
+			t.Errorf("unexpected model %q", model)
+		}
+	}
+	for model, w := range want {
+		p, ok := got[model]
+		if !ok {
+			t.Errorf("%s: missing", model)
+			continue
+		}
+		if p.Rates != w {
+			t.Errorf("%s: rates %+v, want %+v", model, p.Rates, w)
+		}
+		if model == "claude-haiku-5-5" {
+			continue
+		}
+		if p.Tier != nil || p.TierAbove != 0 {
+			t.Errorf("%s: unexpected tier above %d: %+v", model, p.TierAbove, p.Tier)
+		}
+	}
+	haiku := got["claude-haiku-5-5"]
+	if haiku.TierAbove != 100000 {
+		t.Errorf("claude-haiku-5-5: tier above %d, want 100000", haiku.TierAbove)
+	}
+	if want := (Rates{0.50, 0.625, 1, 0.05, 2.50}); haiku.Tier == nil || *haiku.Tier != want {
+		t.Errorf("claude-haiku-5-5: tier %+v, want %+v", haiku.Tier, want)
+	}
+}
+
+func TestNegativeUsageIgnored(t *testing.T) {
+	neg := Usage{Input: -1e6, Output: -1e6, CacheCreation: -1e6, CacheRead: -1e6, CacheWrite5m: -1e6, CacheWrite1h: -1e6}
+	opus := DefaultPricing()["claude-opus-4-8"]
+	for _, tc := range []struct {
+		name string
+		u    Usage
+		want float64
+	}{
+		{"all negative", neg, 0},
+		{"negative input", Usage{Input: -1e6, Output: 1e6}, 25},
+		{"negative output", Usage{Input: 1e6, Output: -1e6}, 5},
+		{"negative cache read", Usage{Input: 1e6, CacheRead: -1e6}, 5},
+		{"negative creation total", Usage{CacheCreation: -1e6, CacheWrite5m: 1e6}, 6.25},
+		{"negative 5m write", Usage{CacheCreation: 1e6, CacheWrite5m: -1e6, CacheWrite1h: 1e6}, 10},
+	} {
+		if got := opus.Cost(tc.u); !near(got, tc.want) {
+			t.Errorf("%s: cost = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	haiku := DefaultPricing()["claude-haiku-5-5"]
+	if got := haiku.Cost(Usage{Input: 100000, CacheRead: 1, CacheCreation: -1}); !near(got, 0.050000050) {
+		t.Errorf("negative cache write kept the prompt in the base tier: cost = %v, want 0.05000005", got)
+	}
+
+	m := New()
+	m.AddTokens("r", "s", "claude-3-5-sonnet", "c", Usage{Input: 10, Output: -5, CacheCreation: -3, CacheRead: -2})
+	m.AddTokens("r", "s", "gpt-4o", "c", neg)
+	want := `
+# HELP ccproxy_cost_unpriced_tokens_total Tokens of responses whose model has no price, so are missing from cost_usd_total, by model family.
+# TYPE ccproxy_cost_unpriced_tokens_total counter
+ccproxy_cost_unpriced_tokens_total{model="claude-3-5-sonnet"} 10
+`
+	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want), "ccproxy_cost_unpriced_tokens_total"); err != nil {
+		t.Error(err)
+	}
+}
