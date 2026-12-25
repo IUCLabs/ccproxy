@@ -151,16 +151,19 @@ same subscription for a session, which keeps the upstream prompt cache warm,
 and disabling a subscription moves only the sessions that were on it. The
 role's order does not matter.
 
-An upstream 401, or a 429 carrying any `anthropic-ratelimit-unified-*`
-header, cools that subscription on the replica that saw it: new requests skip
+An upstream 401, or a 429 with `anthropic-ratelimit-unified-status: rejected`
+(or with other `anthropic-ratelimit-unified-*` headers but no status), cools
+that subscription on the replica that saw it: new requests skip
 it, by alias, until the cooldown ends. A 429 sets the cooldown from
 `anthropic-ratelimit-unified-reset` (Unix seconds), else `retry-after`, else
 `SUBSCRIPTION_COOLDOWN`; a 401 always uses `SUBSCRIPTION_COOLDOWN`. Every
 cooldown is capped at `SUBSCRIPTION_COOLDOWN_MAX`. A 401 also drops the
 subscription's cached setup-token, so a rotated one is read from Vault at
-once. A 429 without those headers is not a subscription limit: it is passed
-through and cools nothing. When every subscription is cooling, the one whose
-cooldown ends first is tried anyway.
+once. Any other 429, such as one without those headers or with status
+`allowed` or `allowed_warning`, is not a subscription limit: it is passed
+through and cools nothing. When no subscription that is not cooling can
+supply a setup-token, the one whose cooldown ends first is tried anyway, and
+if its setup-token cannot be read, the next whose cooldown ends first.
 
 If nothing has reached the client yet, a request that cooled its subscription
 is sent once more, to the next subscription in its rendezvous order that is
