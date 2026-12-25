@@ -15,6 +15,7 @@ import (
 
 	"github.com/IUCLabs/ccproxy/internal/config"
 	"github.com/IUCLabs/ccproxy/internal/keyauth"
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 	"github.com/IUCLabs/ccproxy/internal/store"
 	"github.com/IUCLabs/ccproxy/internal/vault"
 )
@@ -96,15 +97,28 @@ func openDBAttempt(cfg config.DB, creds dbCredentials, open func(context.Context
 }
 
 // dbError is a redacted driver error that still matches errDBAuth when the
-// database rejected the credentials.
+// database rejected the credentials, and the context error that cut it short.
 type dbError struct {
 	msg  string
 	auth bool
+	ctx  error
 }
 
 func (e *dbError) Error() string { return e.msg }
 
-func (e *dbError) Is(target error) bool { return e.auth && target == errDBAuth }
+func (e *dbError) Is(target error) bool {
+	return (e.auth && target == errDBAuth) || (e.ctx != nil && target == e.ctx)
+}
+
+func contextErr(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	}
+	return nil
+}
 
 // isAuthFailure reports SQLSTATE 28P01 (invalid_password) or 28000
 // (invalid_authorization_specification), which a new connection gets once the
@@ -116,7 +130,7 @@ func isAuthFailure(err error) bool {
 
 // redactErr classifies err before its text, and so its type, is replaced.
 func redactErr(err error, password string) error {
-	return &dbError{msg: redact(err, password), auth: isAuthFailure(err)}
+	return &dbError{msg: redact(err, password), auth: isAuthFailure(err), ctx: contextErr(err)}
 }
 
 // redactingStore strips the password it was opened with from errors.
@@ -193,6 +207,7 @@ type dbOpener struct {
 	watchInterval   time.Duration
 	reopenAfter     time.Duration
 	authReopenEvery time.Duration
+	m               *metrics.Metrics
 
 	done chan struct{}
 	// authFailed holds one pending signal that the open store's credentials were rejected.
@@ -355,6 +370,7 @@ func (o *dbOpener) openStore(ctx context.Context, refresh bool) bool {
 			return false
 		}
 		refresh = errors.Is(err, errDBAuth)
+		o.m.DBError()
 		o.log.Warn("database open failed", "err", err, "retry_in", backoff)
 		if o.sleep(ctx, backoff) != nil {
 			return false
@@ -392,7 +408,17 @@ func withStore[T any](o *dbOpener, f func(dbStore) (T, error)) (T, error) {
 	if errors.Is(err, errDBAuth) {
 		o.signalAuthFailure(s)
 	}
+	if isDBError(err) {
+		o.m.DBError()
+	}
 	return v, err
+}
+
+// isDBError reports a failure of the database itself, not a verdict on the
+// request, a store lacking a method or a cancelled caller.
+func isDBError(err error) bool {
+	return err != nil && !isStoreSentinel(err) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, errNoPurge) && !errors.Is(err, errNoAdmin) && !errors.Is(err, errNoCount)
 }
 
 func (o *dbOpener) signalAuthFailure(s dbStore) {

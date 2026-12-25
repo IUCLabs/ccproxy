@@ -88,7 +88,7 @@ func (s *Static) Authenticate(_ context.Context, key string) (proxy.Principal, e
 	if !s.hashes[sha256.Sum256([]byte(key))] {
 		return proxy.Principal{}, proxy.ErrInvalidKey
 	}
-	return proxy.Principal{Subscriptions: []proxy.Subscription{{Alias: DevAlias, Name: s.subscription}}}, nil
+	return proxy.Principal{Subscriptions: []proxy.Subscription{{Alias: DevAlias, Name: s.subscription}}, Role: DevAlias, ClientName: DevAlias}, nil
 }
 
 // HasToken reports whether the file carries the subscription's oauth_token.

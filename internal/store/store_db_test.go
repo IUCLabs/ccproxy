@@ -481,6 +481,25 @@ func TestPurgeKeys(t *testing.T) {
 	}
 }
 
+func TestCountActiveKeys(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	seedRole(t, s, 0)
+	issue(t, s, "sk-ccp-a", "agents/default", 0)
+	issue(t, s, "sk-ccp-b", "agents/other", 0)
+	gone := issue(t, s, "sk-ccp-c", "agents/default", 0)
+	if _, _, err := s.RevokeKey(ctx, gone.ID, "admin"); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	got, err := s.CountActiveKeys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got["agents"] != 2 {
+		t.Errorf("CountActiveKeys = %v, want agents:2", got)
+	}
+}
+
 func TestTouchKeysSkipsLockedRows(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

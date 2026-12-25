@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/IUCLabs/ccproxy/internal/config"
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 	"github.com/IUCLabs/ccproxy/internal/store"
 )
 
@@ -69,6 +70,7 @@ type Client struct {
 	login *vaultapi.Client
 	log   *slog.Logger
 	now   func() time.Time
+	m     *metrics.Metrics
 
 	logins singleflight.Group
 
@@ -227,6 +229,26 @@ func validPath(p string) bool {
 	return true
 }
 
+// SetMetrics has failed logins and refreshes counted in m. Call it before Run.
+func (c *Client) SetMetrics(m *metrics.Metrics) { c.m = m }
+
+// ErrorReason classifies err by the package's errors, for metrics.
+func ErrorReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	case errors.Is(err, ErrMissingField):
+		return "missing_field"
+	case errors.Is(err, ErrDenied):
+		return "denied"
+	case errors.Is(err, ErrLoginRejected):
+		return "login_rejected"
+	case errors.Is(err, ErrUnavailable):
+		return "unavailable"
+	}
+	return "other"
+}
+
 // Ready reports an error until the first login succeeds.
 func (c *Client) Ready() error {
 	c.mu.Lock()
@@ -247,6 +269,7 @@ func (c *Client) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			c.m.VaultRefreshError(ErrorReason(err))
 			c.log.Warn("vault login failed", "err", err, "retry_in", backoff)
 			backoff = min(backoff*2, maxBackoff)
 		} else {
@@ -465,6 +488,9 @@ func (c *Client) refresh(ctx context.Context, path string, fields []string, fl *
 	}
 	c.mu.Unlock()
 	t.Stop()
+	if err != nil {
+		c.m.VaultRefreshError(ErrorReason(err))
+	}
 	if stale {
 		c.log.Warn("serving cached vault secret after a failed refresh", "err", err, "retry_in", unavailableBackoff)
 	}

@@ -16,13 +16,13 @@ func TestNewKeysHandler(t *testing.T) {
 	db := newDBOpener(func(context.Context, bool) (dbStore, error) { return &fakeStore{}, nil }, discardLog())
 	oidc := config.OIDC{IssuerURL: "https://vault.example.com/v1/identity/oidc", Audience: "ccproxy"}
 
-	if h, err := newKeysHandler(config.Config{}, db, discardLog()); h != nil || err != nil {
+	if h, err := newKeysHandler(config.Config{}, db, nil, discardLog()); h != nil || err != nil {
 		t.Errorf("OIDC off: handler %v, err %v; want neither", h, err)
 	}
-	if _, err := newKeysHandler(config.Config{OIDC: oidc}, nil, discardLog()); err == nil || !strings.Contains(err.Error(), "DB_HOST") {
+	if _, err := newKeysHandler(config.Config{OIDC: oidc}, nil, nil, discardLog()); err == nil || !strings.Contains(err.Error(), "DB_HOST") {
 		t.Errorf("OIDC without DB: err = %v, want one naming DB_HOST", err)
 	}
-	h, err := newKeysHandler(config.Config{OIDC: oidc}, db, discardLog())
+	h, err := newKeysHandler(config.Config{OIDC: oidc}, db, nil, discardLog())
 	if err != nil || h == nil {
 		t.Fatalf("handler %v, err %v", h, err)
 	}
@@ -33,7 +33,7 @@ func TestNewKeysHandler(t *testing.T) {
 	}
 
 	t.Setenv("VAULT_SKIP_VERIFY", "true")
-	if _, err := newKeysHandler(config.Config{OIDC: oidc}, db, discardLog()); err == nil || !strings.Contains(err.Error(), "VAULT_SKIP_VERIFY") {
+	if _, err := newKeysHandler(config.Config{OIDC: oidc}, db, nil, discardLog()); err == nil || !strings.Contains(err.Error(), "VAULT_SKIP_VERIFY") {
 		t.Errorf("VAULT_SKIP_VERIFY: err = %v, want it rejected", err)
 	}
 }

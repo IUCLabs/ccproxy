@@ -309,3 +309,24 @@ WHERE k.id = target.id`, cutoff)
 	}
 	return tag.RowsAffected(), true, mapErr(tx.Commit(ctx))
 }
+
+// CountActiveKeys returns the number of active keys per role.
+func (s *Store) CountActiveKeys(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.pool.Query(ctx, `SELECT role, count(*) FROM keys
+WHERE revoked_at IS NULL AND expires_at > now()
+GROUP BY role`)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var role string
+		var n int64
+		if err := rows.Scan(&role, &n); err != nil {
+			return nil, mapErr(err)
+		}
+		out[role] = n
+	}
+	return out, mapErr(rows.Err())
+}

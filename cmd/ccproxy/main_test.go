@@ -34,6 +34,9 @@ func TestMain(m *testing.M) {
 		main()
 		return
 	}
+	if err := os.Setenv("METRICS_ADDR", "127.0.0.1:0"); err != nil {
+		panic(err)
+	}
 	os.Exit(m.Run())
 }
 
