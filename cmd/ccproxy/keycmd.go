@@ -85,7 +85,8 @@ func (o *keyOpts) fetch(cmd *cobra.Command) (keyclient.Config, exchange.Response
 	if err != nil {
 		return cfg, exchange.Response{}, &keyclient.StageError{Stage: keyclient.StageConfig, Err: err}
 	}
-	c := &keyclient.Client{Vault: vc, Proxy: &http.Client{}}
+	proxy := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	c := &keyclient.Client{Vault: vc, Proxy: proxy}
 	key, err := c.Fetch(cmd.Context(), cfg)
 	return cfg, key, err
 }

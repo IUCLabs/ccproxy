@@ -168,15 +168,19 @@ func (c *Client) Fetch(ctx context.Context, cfg Config) (exchange.Response, erro
 	defer cancel()
 	r := &run{c: c, cfg: cfg}
 	token := cfg.VaultToken
+	loggedIn := false
 	if token == "" {
 		t, err := r.login(ctx)
 		if err != nil {
 			return exchange.Response{}, &StageError{StageLogin, err}
 		}
-		token = t
+		token, loggedIn = t, true
 	}
 	r.secrets = append(r.secrets, token)
 	jwt, err := r.identityToken(ctx, token)
+	if loggedIn {
+		_ = r.vault(ctx, http.MethodPost, "auth/token/revoke-self", token, nil, &struct{}{})
+	}
 	if err != nil {
 		return exchange.Response{}, &StageError{StageIdentity, err}
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -176,6 +177,29 @@ func TestKeyExecFailures(t *testing.T) {
 	}
 	if _, err := k.run("exec"); err == nil {
 		t.Fatal("exec without a command succeeded")
+	}
+}
+
+func TestKeyExchangeRedirectNotFollowed(t *testing.T) {
+	k := newKeyTest(t)
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"k1","key":"` + keyValue + `","expires_at":"2026-12-29T00:00:00Z"}`))
+	}))
+	t.Cleanup(target.Close)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirect.Close)
+	k.env["CCPROXY_URL"] = redirect.URL
+	_, err := k.run("print")
+	if err == nil || !strings.HasPrefix(err.Error(), "exchange: HTTP 307") {
+		t.Fatalf("err = %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("redirect target got %d requests", n)
 	}
 }
 

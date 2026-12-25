@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,10 +33,12 @@ type fakes struct {
 	namespace    string
 	auth         string
 	exchangeBody map[string]string
+	calls        []string
+	revoked      []string
 
-	loginStatus, idStatus, exchangeStatus int
-	loginErrs                             []string
-	exchangeMsg                           string
+	loginStatus, idStatus, exchangeStatus, revokeStatus int
+	loginErrs                                           []string
+	exchangeMsg                                         string
 }
 
 func newFakes(t *testing.T) *fakes {
@@ -48,6 +51,7 @@ func newFakes(t *testing.T) *fakes {
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/login"):
 			f.logins++
+			f.calls = append(f.calls, "login")
 			f.loginPath = r.URL.Path
 			_ = json.NewDecoder(r.Body).Decode(&f.loginBody)
 			if f.loginStatus != 0 {
@@ -57,6 +61,7 @@ func newFakes(t *testing.T) *fakes {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"client_token": vaultToken}})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/identity/oidc/token/"):
+			f.calls = append(f.calls, "identity")
 			f.idPath = r.URL.Path
 			f.idToken = r.Header.Get("X-Vault-Token")
 			f.namespace = r.Header.Get("X-Vault-Namespace")
@@ -66,6 +71,14 @@ func newFakes(t *testing.T) *fakes {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"token": idJWT}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/auth/token/revoke-self":
+			f.calls = append(f.calls, "revoke")
+			f.revoked = append(f.revoked, r.Header.Get("X-Vault-Token"))
+			if f.revokeStatus != 0 {
+				w.WriteHeader(f.revokeStatus)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -153,6 +166,21 @@ func TestFetchFullFlow(t *testing.T) {
 	if f.auth != "Bearer "+idJWT || f.exchangeBody["role"] != "agents" || f.exchangeBody["ttl"] != "8h" {
 		t.Fatalf("exchange auth %q body %v", f.auth, f.exchangeBody)
 	}
+	if !slices.Equal(f.calls, []string{"login", "identity", "revoke"}) || !slices.Equal(f.revoked, []string{vaultToken}) {
+		t.Fatalf("vault calls %q, revoked %q", f.calls, f.revoked)
+	}
+}
+
+func TestFetchRevokeFailureIgnored(t *testing.T) {
+	f := newFakes(t)
+	f.revokeStatus = http.StatusForbidden
+	key, err := fetch(t, f.config(t))
+	if err != nil || key != theKey {
+		t.Fatalf("key %q err %v", key, err)
+	}
+	if !slices.Equal(f.revoked, []string{vaultToken}) {
+		t.Fatalf("revoked %q", f.revoked)
+	}
 }
 
 func TestFetchCustomMountAndRoles(t *testing.T) {
@@ -175,8 +203,8 @@ func TestFetchSkipsLoginWithVaultToken(t *testing.T) {
 	if _, err := fetch(t, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if f.logins != 0 || f.idToken != "hvs.given" {
-		t.Fatalf("logins = %d, identity token header %q", f.logins, f.idToken)
+	if f.logins != 0 || f.idToken != "hvs.given" || len(f.revoked) != 0 {
+		t.Fatalf("logins = %d, identity token header %q, revoked %q", f.logins, f.idToken, f.revoked)
 	}
 }
 

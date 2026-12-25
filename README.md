@@ -225,10 +225,10 @@ service-account token, reads an identity token and exchanges it for a key.
 | `ccproxy key exec -- <command> [args...]` | Replaces itself with the command, those three variables set |
 | `ccproxy key install <dir>` | Copies its own binary to `<dir>/ccproxy`, so an init container can share it |
 
-`--role` overrides `CCPROXY_ROLE`, `--ttl` asks for a shorter key, and
-`--timeout` (default `30s`) bounds the three steps together. An error names
-the step that failed (`config`, `vault login`, `identity token` or
-`exchange`) and never holds a token or key.
+`--role` overrides `CCPROXY_ROLE`, `--ttl` asks for another lifetime, capped
+at the role's `max_ttl`, and `--timeout` (default `30s`) bounds the three
+steps together. An error names the step that failed (`config`,
+`vault login`, `identity token` or `exchange`) and never holds a token or key.
 
 Both variables carry the key: Claude Code sends `ANTHROPIC_AUTH_TOKEN` as a
 bearer token, used without the interactive approval prompt an API key gets,
@@ -280,9 +280,10 @@ spec:
           - serviceAccountToken: {path: token, audience: vault, expirationSeconds: 600}
 ```
 
-A key is fetched once, at start, and lives for the role's `ttl`; a process
-that outlives it gets 401s and should be restarted. A shell can use
-`eval "$(ccproxy key print --env)"` instead of `exec`.
+A key is fetched once, at start, and lives for the role's `ttl` (or `--ttl`);
+a process that outlives it gets 401s and should be restarted. A shell can use
+`env=$(ccproxy key print --env) && eval "$env"` instead of `exec`; a bare
+`eval "$(...)"` succeeds even when the fetch fails.
 
 ### Admin API
 
