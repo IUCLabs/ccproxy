@@ -59,7 +59,14 @@ func newKeyCmdWith(d keyDeps) *cobra.Command {
 			"variables, VAULT_K8S_MOUNT (default " + keyclient.DefaultK8sMount + "), VAULT_K8S_ROLE (default " +
 			keyclient.DefaultK8sRole + "),\nVAULT_K8S_TOKEN_PATH (default " + keyclient.ProjectedToken + ", then " +
 			keyclient.ServiceAccount + "),\nCCPROXY_OIDC_ROLE (default " + keyclient.DefaultOIDCRole + "), CCPROXY_URL, CCPROXY_ROLE.",
-		Args: cobra.NoArgs,
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())
+			}
+			cmd.SetOut(cmd.ErrOrStderr())
+			return cmd.Help()
+		},
 	}
 	pf := cmd.PersistentFlags()
 	pf.StringVar(&o.role, "role", "", "ccproxy role to ask for (default $CCPROXY_ROLE)")

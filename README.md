@@ -241,12 +241,13 @@ while `--bare` mode and the Anthropic SDKs read `ANTHROPIC_API_KEY`.
 | `CCPROXY_OIDC_ROLE` | `ccproxy` | Vault identity token role, whose audience is `OIDC_AUDIENCE` |
 | `VAULT_ADDR` | required | Vault address; https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
 | `VAULT_TOKEN` | unset | Skips the login when set |
+| `VAULT_NAMESPACE` | unset | Vault namespace for the login, identity token and revoke requests |
 | `VAULT_K8S_MOUNT` | `kubernetes` | Kubernetes auth mount path |
 | `VAULT_K8S_ROLE` | `default` | Kubernetes auth role |
 | `VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/vault/token`, else `/var/run/secrets/kubernetes.io/serviceaccount/token` | Service-account JWT |
 
-`VAULT_CACERT`, `VAULT_NAMESPACE` and the other TLS variables apply to Vault
-only; ccproxy is reached with the system trust roots.
+`VAULT_CACERT` and the other Vault TLS variables apply to Vault only; ccproxy
+is reached with the system trust roots.
 
 The ccproxy image has no shell, so copy the binary into the Claude Code
 container with an init container and wrap the command:

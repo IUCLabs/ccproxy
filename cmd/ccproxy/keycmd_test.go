@@ -248,3 +248,34 @@ func TestKeyInstall(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestKeyUnknownSubcommand(t *testing.T) {
+	for _, args := range [][]string{{"key", "pritn"}, {"key", "--role", "x", "pritn"}} {
+		root := newRootCmd()
+		var out, errOut bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&errOut)
+		root.SetArgs(args)
+		err := root.Execute()
+		if err == nil || !strings.Contains(err.Error(), `unknown command "pritn" for "ccproxy key"`) {
+			t.Fatalf("%q: err = %v", args, err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("%q: stdout = %q, want nothing", args, out.String())
+		}
+	}
+}
+
+func TestKeyNoArgsHelpOnStderr(t *testing.T) {
+	cmd := newKeyCmdWith(keyDeps{})
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs(nil)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 || !strings.Contains(errOut.String(), "Usage:") {
+		t.Fatalf("stdout %q stderr %q", out.String(), errOut.String())
+	}
+}

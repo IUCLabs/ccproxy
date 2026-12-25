@@ -39,12 +39,20 @@ type fakes struct {
 	loginStatus, idStatus, exchangeStatus, revokeStatus int
 	loginErrs                                           []string
 	exchangeMsg                                         string
+	idBlock                                             chan struct{}
 }
 
 func newFakes(t *testing.T) *fakes {
 	t.Helper()
 	f := &fakes{}
 	f.vault = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.idBlock != nil && strings.HasPrefix(r.URL.Path, "/v1/identity/oidc/token/") {
+			select {
+			case <-f.idBlock:
+			case <-r.Context().Done():
+			}
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -241,6 +249,9 @@ func TestFetchStageErrors(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 			assertNoSecrets(t, err)
+			if tc.stage == StageIdentity && !slices.Equal(f.revoked, []string{vaultToken}) {
+				t.Fatalf("revoked %q, want the login token", f.revoked)
+			}
 		})
 	}
 }
@@ -314,5 +325,65 @@ func TestFromEnvDefaults(t *testing.T) {
 		return ""
 	}); err == nil {
 		t.Fatal("bad VAULT_ALLOW_INSECURE_HTTP accepted")
+	}
+}
+
+func TestFetchRevokesAfterIdentityTimeout(t *testing.T) {
+	f := newFakes(t)
+	f.idBlock = make(chan struct{})
+	t.Cleanup(func() { close(f.idBlock) })
+	cfg := f.config(t)
+	cfg.Timeout = 100 * time.Millisecond
+	_, err := fetch(t, cfg)
+	var se *StageError
+	if !errors.As(err, &se) || se.Stage != StageIdentity || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err = %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.revoked, []string{vaultToken}) {
+		t.Fatalf("revoked %q, want the login token", f.revoked)
+	}
+}
+
+func TestTokenPathFallback(t *testing.T) {
+	dir := t.TempDir()
+	sa := filepath.Join(dir, "sa")
+	if err := os.WriteFile(sa, []byte(saJWT), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := tokenCandidates
+	t.Cleanup(func() { tokenCandidates = old })
+
+	tokenCandidates = []string{filepath.Join(dir, "missing"), sa}
+	if p, err := (&run{}).tokenPath(); err != nil || p != sa {
+		t.Fatalf("missing projected token: path %q err %v", p, err)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	locked := filepath.Join(dir, "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locked, "token"), []byte(saJWT), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	tokenCandidates = []string{filepath.Join(locked, "token"), sa}
+	f := newFakes(t)
+	cfg := f.config(t)
+	cfg.TokenPath = ""
+	_, err := fetch(t, cfg)
+	var se *StageError
+	if !errors.As(err, &se) || se.Stage != StageLogin || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("err = %v, want a login error naming permission denied", err)
+	}
+	if f.logins != 0 {
+		t.Fatalf("logins = %d, want no fallback login", f.logins)
 	}
 }

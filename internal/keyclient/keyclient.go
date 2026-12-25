@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,7 +30,10 @@ const (
 	ServiceAccount   = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	maxResponseBytes = 64 << 10
 	maxErrorText     = 300
+	revokeTimeout    = 5 * time.Second
 )
+
+var tokenCandidates = []string{ProjectedToken, ServiceAccount}
 
 // Stages name the step that failed in a StageError.
 const (
@@ -179,7 +183,9 @@ func (c *Client) Fetch(ctx context.Context, cfg Config) (exchange.Response, erro
 	r.secrets = append(r.secrets, token)
 	jwt, err := r.identityToken(ctx, token)
 	if loggedIn {
-		_ = r.vault(ctx, http.MethodPost, "auth/token/revoke-self", token, nil, &struct{}{})
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
+		_ = r.vault(rctx, http.MethodPost, "auth/token/revoke-self", token, nil, &struct{}{})
+		rcancel()
 	}
 	if err != nil {
 		return exchange.Response{}, &StageError{StageIdentity, err}
@@ -202,12 +208,16 @@ func (r *run) tokenPath() (string, error) {
 	if r.cfg.TokenPath != "" {
 		return r.cfg.TokenPath, nil
 	}
-	for _, p := range []string{ProjectedToken, ServiceAccount} {
-		if _, err := os.Stat(p); err == nil {
+	for _, p := range tokenCandidates {
+		_, err := os.Stat(p)
+		if err == nil {
 			return p, nil
 		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("service-account token %s: %w", p, errors.Unwrap(err))
+		}
 	}
-	return "", fmt.Errorf("no service-account token at %s or %s; set VAULT_K8S_TOKEN_PATH or VAULT_TOKEN", ProjectedToken, ServiceAccount)
+	return "", fmt.Errorf("no service-account token at %s; set VAULT_K8S_TOKEN_PATH or VAULT_TOKEN", strings.Join(tokenCandidates, " or "))
 }
 
 func (r *run) login(ctx context.Context) (string, error) {
