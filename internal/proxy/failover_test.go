@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -35,13 +36,23 @@ func (a poolAuth) Authenticate(_ context.Context, key string) (Principal, error)
 	return Principal{Subscriptions: a.subs, Client: "ent-1\x00laptop"}, nil
 }
 
-// poolTokens serves one token per subscription and records invalidations.
+// poolTokens serves one token per subscription, failing for those in fail,
+// and records invalidations.
 type poolTokens struct {
 	mu          sync.Mutex
 	invalidated []string
+	rejected    []string
+	fail        map[string]bool
+	reads       []string
 }
 
-func (*poolTokens) Token(_ context.Context, sub string) (string, error) {
+func (p *poolTokens) Token(_ context.Context, sub string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reads = append(p.reads, sub)
+	if p.fail[sub] {
+		return "", fmt.Errorf("vault unavailable")
+	}
 	switch sub {
 	case subName:
 		return upstreamTok, nil
@@ -51,10 +62,20 @@ func (*poolTokens) Token(_ context.Context, sub string) (string, error) {
 	return "", fmt.Errorf("unknown subscription")
 }
 
-func (p *poolTokens) Invalidate(sub string) {
+func (p *poolTokens) Invalidate(sub, rejected string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.invalidated = append(p.invalidated, sub)
+	p.rejected = append(p.rejected, rejected)
+}
+
+func (p *poolTokens) failing(subs ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fail = map[string]bool{}
+	for _, s := range subs {
+		p.fail[s] = true
+	}
 }
 
 func (p *poolTokens) calls() []string {
@@ -112,6 +133,11 @@ func tokenOf(s Subscription) string {
 // subscription's bearer token.
 func newPool(t *testing.T, opts Options, respond func(w http.ResponseWriter, token string)) *pool {
 	t.Helper()
+	return newPoolOf(t, []Subscription{subA, subB}, opts, respond)
+}
+
+func newPoolOf(t *testing.T, subs []Subscription, opts Options, respond func(w http.ResponseWriter, token string)) *pool {
+	t.Helper()
 	pl := &pool{tokens: &poolTokens{}, clock: &fakeClock{now: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)}, logs: &syncBuffer{}}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
@@ -123,7 +149,7 @@ func newPool(t *testing.T, opts Options, respond func(w http.ResponseWriter, tok
 	}))
 	t.Cleanup(up.Close)
 	opts.Now = pl.clock.Now
-	p, err := New(up.URL, poolAuth{subs: []Subscription{subA, subB}}, pl.tokens, slog.New(slog.NewJSONHandler(pl.logs, &slog.HandlerOptions{Level: slog.LevelDebug})), opts)
+	p, err := New(up.URL, poolAuth{subs: subs}, pl.tokens, slog.New(slog.NewJSONHandler(pl.logs, &slog.HandlerOptions{Level: slog.LevelDebug})), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,6 +311,9 @@ func TestUnauthorizedCoolsInvalidatesAndRetries(t *testing.T) {
 	if inv := pl.tokens.calls(); !slices.Equal(inv, []string{first.Name}) {
 		t.Errorf("invalidated = %q, want the rejected subscription's token only", inv)
 	}
+	if rej := pl.tokens.rejected; len(rej) != 1 || rej[0] != tokenOf(first) {
+		t.Error("Invalidate was not given the token the upstream rejected")
+	}
 	pl.logs.assertNoSecrets(t)
 	if !strings.Contains(pl.logs.String(), first.Alias) {
 		t.Errorf("logs do not name the cooled subscription by alias: %s", pl.logs.String())
@@ -386,20 +415,35 @@ func TestNoRetryWithoutReplayBuffer(t *testing.T) {
 }
 
 func TestNoRetryAfterBytesReachClient(t *testing.T) {
-	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) {
-		w.Header().Set("Link", "</x>; rel=preload")
-		w.WriteHeader(http.StatusEarlyHints)
-		w.WriteHeader(http.StatusUnauthorized)
-	})
-	if code, _, _ := pl.post(t, "{}"); code != http.StatusUnauthorized {
-		t.Errorf("status = %d, want 401", code)
-	}
-	if n := len(pl.seen()); n != 1 {
-		t.Errorf("upstream hits = %d, want 1: an informational response already reached the client", n)
+	for _, tc := range []struct {
+		name   string
+		status int
+		final  func(w http.ResponseWriter, pl *pool)
+	}{
+		{"401", http.StatusUnauthorized, func(w http.ResponseWriter, _ *pool) { w.WriteHeader(http.StatusUnauthorized) }},
+		{"unified 429", http.StatusTooManyRequests, func(w http.ResponseWriter, pl *pool) { unifiedLimit(w, pl.clock.Now().Add(time.Minute)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pl *pool
+			pl = newPool(t, Options{}, func(w http.ResponseWriter, _ string) {
+				w.Header().Set("Link", "</x>; rel=preload")
+				w.WriteHeader(http.StatusEarlyHints)
+				tc.final(w, pl)
+			})
+			if code, _, _ := pl.post(t, "{}"); code != tc.status {
+				t.Errorf("status = %d, want %d", code, tc.status)
+			}
+			if n := len(pl.seen()); n != 1 {
+				t.Errorf("upstream hits = %d, want 1: an informational response already reached the client", n)
+			}
+			if d := pl.cooling(order()[0].Alias); d <= 0 {
+				t.Error("subscription not cooled")
+			}
+		})
 	}
 }
 
-func TestStreamIsNotRetried(t *testing.T) {
+func TestInStreamErrorNeitherCoolsNorRetries(t *testing.T) {
 	first := order()[0]
 	var calls atomic.Int32
 	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) {
@@ -465,4 +509,208 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestTokenFailureMovesToNextSubscription(t *testing.T) {
+	first, second := order()[0], order()[1]
+	pl := newPool(t, Options{Cooldown: 2 * time.Minute}, func(w http.ResponseWriter, _ string) { _, _ = io.WriteString(w, `{"ok":true}`) })
+	pl.tokens.failing(first.Name)
+	code, _, body := pl.post(t, "{}")
+	if code != http.StatusOK || body != `{"ok":true}` {
+		t.Fatalf("client got %d %q, want the other subscription's answer", code, body)
+	}
+	if hits := pl.seen(); len(hits) != 1 || hits[0].token != tokenOf(second) {
+		t.Errorf("hits = %+v, want one on the subscription whose token could be read", hits)
+	}
+	if d := pl.cooling(first.Alias); d != 2*time.Minute {
+		t.Errorf("cooldown = %v, want the configured 2m", d)
+	}
+	pl.logs.assertNoSecrets(t)
+}
+
+func TestTokenFailureEverywhereIsUnavailable(t *testing.T) {
+	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) { _, _ = io.WriteString(w, "{}") })
+	pl.tokens.failing(subA.Name, subB.Name)
+	if code, _, body := pl.post(t, "{}"); code != http.StatusServiceUnavailable || !strings.Contains(body, "subscription unavailable") {
+		t.Errorf("client got %d %q, want 503", code, body)
+	}
+	if n := len(pl.seen()); n != 0 {
+		t.Errorf("upstream hits = %d, want 0", n)
+	}
+}
+
+func TestRetryTargetTokenFailurePassesOriginalThrough(t *testing.T) {
+	first, second := order()[0], order()[1]
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+		answer func(w http.ResponseWriter, pl *pool)
+	}{
+		{"401", http.StatusUnauthorized, "bad token", func(w http.ResponseWriter, _ *pool) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"bad token"}}`)
+		}},
+		{"unified 429", http.StatusTooManyRequests, "limited", func(w http.ResponseWriter, pl *pool) {
+			unifiedLimit(w, pl.clock.Now().Add(time.Minute))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pl *pool
+			pl = newPool(t, Options{}, func(w http.ResponseWriter, _ string) { tc.answer(w, pl) })
+			pl.tokens.failing(second.Name)
+			code, _, body := pl.post(t, "{}")
+			if code != tc.status || !strings.Contains(body, tc.want) {
+				t.Errorf("client got %d %q, want the original %d", code, body, tc.status)
+			}
+			if hits := pl.seen(); len(hits) != 1 || hits[0].token != tokenOf(first) {
+				t.Errorf("hits = %+v, want only the first attempt", hits)
+			}
+			if pl.cooling(second.Alias) <= 0 {
+				t.Error("the subscription whose token failed was not cooled")
+			}
+		})
+	}
+}
+
+func TestClientGoneWhileReadingTokenIsNotAnError(t *testing.T) {
+	block := make(chan struct{})
+	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) { _, _ = io.WriteString(w, "{}") })
+	src := &blockingTokens{entered: block}
+	pl.p.tokens = src
+	ctx, cancel := context.WithCancel(t.Context())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, pl.url+"/v1/messages", strings.NewReader("{}"))
+	req.Header.Set("X-Api-Key", goodKey)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-block
+	cancel()
+	<-done
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(pl.logs.String(), "client cancelled") {
+		if time.Now().After(deadline) {
+			t.Fatalf("no cancellation logged: %s", pl.logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if logs := pl.logs.String(); strings.Contains(logs, `"level":"ERROR"`) || strings.Contains(logs, "token unavailable") {
+		t.Errorf("a client leaving was logged as a failure: %s", logs)
+	}
+	if pl.cooling(subA.Alias) > 0 || pl.cooling(subB.Alias) > 0 {
+		t.Error("a client leaving cooled a subscription")
+	}
+}
+
+type blockingTokens struct {
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (b *blockingTokens) Token(ctx context.Context, _ string) (string, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// inFlightBudget posts body and reports the budget in use while the upstream
+// holds the request.
+func inFlightBudget(t *testing.T, subs []Subscription, opts Options, body string) (during int64, pl *pool) {
+	t.Helper()
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	pl = newPoolOf(t, subs, opts, func(w http.ResponseWriter, _ string) {
+		arrived <- struct{}{}
+		<-release
+		_, _ = io.WriteString(w, "{}")
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pl.post(t, body)
+	}()
+	<-arrived
+	during = pl.p.budget.inUse()
+	close(release)
+	<-done
+	if n := pl.p.budget.inUse(); n != 0 {
+		t.Errorf("budget in use after the request = %d, want 0", n)
+	}
+	return during, pl
+}
+
+func TestSingleSubscriptionIsNotBuffered(t *testing.T) {
+	body := strings.Repeat("x", 100)
+	if during, _ := inFlightBudget(t, []Subscription{subA}, Options{}, body); during != 0 {
+		t.Errorf("budget in use = %d with one subscription, want 0: nothing to retry on", during)
+	}
+	if during, _ := inFlightBudget(t, []Subscription{subA, subB}, Options{}, body); during != int64(len(body)) {
+		t.Errorf("budget in use = %d with two subscriptions, want %d", during, len(body))
+	}
+}
+
+func TestBudgetExhaustedStreamsWithoutRetry(t *testing.T) {
+	pl := newPool(t, Options{MaxReplayBody: 1 << 10, ReplayBudget: 64}, func(w http.ResponseWriter, _ string) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	if !pl.p.budget.reserve(60) {
+		t.Fatal("reserve failed")
+	}
+	body := strings.Repeat("x", 10)
+	if code, _, _ := pl.post(t, body); code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want the 401 passed through", code)
+	}
+	if hits := pl.seen(); len(hits) != 1 || hits[0].body != body {
+		t.Errorf("hits = %+v; want one carrying the whole body", hits)
+	}
+	pl.p.budget.release(60)
+	pl.clock.advance(time.Hour)
+	if code, _, _ := pl.post(t, body); code != http.StatusUnauthorized {
+		t.Errorf("status = %d", code)
+	}
+	if n := len(pl.seen()); n != 3 {
+		t.Errorf("upstream hits = %d, want 3: once budget is free the request is retried", n)
+	}
+	if n := pl.p.budget.inUse(); n != 0 {
+		t.Errorf("budget in use = %d, want 0", n)
+	}
+}
+
+func TestReplayReleasedWhileResponseStreams(t *testing.T) {
+	release := make(chan struct{})
+	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {}\n\n")
+	})
+	defer close(release)
+	req, _ := http.NewRequest(http.MethodPost, pl.url+"/v1/messages", strings.NewReader(strings.Repeat("x", 100)))
+	req.Header.Set("X-Api-Key", goodKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if _, err := resp.Body.Read(make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if n := pl.p.budget.inUse(); n != 0 {
+		t.Errorf("budget in use while the response streams = %d, want 0: the request can no longer be retried", n)
+	}
+}
+
+func TestReadBodyLimitDoesNotOverflow(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("hello"))
+	r.ContentLength = -1
+	rb, rest, err := readBody(r, math.MaxInt64, &budget{max: math.MaxInt64})
+	if err != nil || rest != nil || rb == nil || string(rb.buf) != "hello" {
+		t.Fatalf("readBody = %v, %v, %v; want the whole body buffered", rb, rest, err)
+	}
+	rb.release()
 }

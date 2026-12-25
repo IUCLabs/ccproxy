@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -157,26 +158,114 @@ func (p *Proxy) resetIn(h http.Header) time.Duration {
 	return min(d, p.opts.MaxCooldown)
 }
 
-// readBody buffers a request body of at most limit bytes so it can be sent
-// again. A longer body comes back as rest, which can be sent only once.
-func readBody(r *http.Request, limit int64) (buf []byte, rest io.ReadCloser, err error) {
-	if r.Body == nil || r.Body == http.NoBody {
-		return []byte{}, nil, nil
+// budget is the process-wide allowance of bytes buffered for retries.
+type budget struct {
+	mu   sync.Mutex
+	max  int64
+	used int64
+}
+
+func (b *budget) reserve(n int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > b.max-b.used {
+		return false
 	}
-	if r.ContentLength > limit {
+	b.used += n
+	return true
+}
+
+func (b *budget) release(n int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used -= n
+}
+
+func (b *budget) inUse() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+// replay is a request body kept so the request can be sent again, holding
+// its reservation of the budget until released.
+type replay struct {
+	buf      []byte
+	reserved int64
+	budget   *budget
+}
+
+// release drops the body and returns its bytes to the budget; it is safe to
+// call more than once and on nil.
+func (r *replay) release() {
+	if r == nil {
+		return
+	}
+	r.buf = nil
+	if r.reserved > 0 {
+		r.budget.release(r.reserved)
+		r.reserved = 0
+	}
+}
+
+// replayBody sends a buffered body and drops it once the transport closes it.
+type replayBody struct {
+	mu sync.Mutex
+	r  *bytes.Reader
+}
+
+func (b *replayBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.r == nil {
+		return 0, io.EOF
+	}
+	return b.r.Read(p)
+}
+
+func (b *replayBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.r = nil
+	return nil
+}
+
+// readBody buffers a request body of at most limit bytes, reserved from b, so
+// it can be sent again. A body over limit, or one whose bytes b cannot spare,
+// comes back as rest, which can be sent only once. A negative limit buffers
+// only empty bodies.
+func readBody(r *http.Request, limit int64, b *budget) (rb *replay, rest io.ReadCloser, err error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return &replay{buf: []byte{}}, nil, nil
+	}
+	if limit < 0 || r.ContentLength > limit {
 		return nil, r.Body, nil
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	want := r.ContentLength
+	if want < 0 {
+		want = limit
+	}
+	if !b.reserve(want) {
+		return nil, r.Body, nil
+	}
+	read := limit
+	if read < math.MaxInt64 {
+		read++
+	}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, read))
 	if err != nil {
+		b.release(want)
 		return nil, nil, err
 	}
-	if int64(len(b)) > limit {
+	if int64(len(buf)) > limit {
+		b.release(want)
 		return nil, struct {
 			io.Reader
 			io.Closer
-		}{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}, nil
+		}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}, nil
 	}
-	return b, nil, nil
+	b.release(want - int64(len(buf)))
+	return &replay{buf: buf, reserved: int64(len(buf)), budget: b}, nil, nil
 }
 
 // trackingWriter records whether anything reached the client, after which a

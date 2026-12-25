@@ -1404,7 +1404,7 @@ func TestInvalidateRereadsAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
-	c.Invalidate(testName)
+	c.Invalidate(testName, setupTok)
 	got, err := c.Token(t.Context(), testName)
 	if err != nil || got != "sk-ant-oat01-rotated" {
 		t.Fatalf("Token() after Invalidate = %q, %v; want the rotated token within the TTL", got, err)
@@ -1412,17 +1412,60 @@ func TestInvalidateRereadsAtOnce(t *testing.T) {
 	if _, reads := f.counts(); reads != 2 {
 		t.Errorf("reads = %d, want 2", reads)
 	}
-	c.Invalidate("bad/name")
+	c.Invalidate("bad/name", setupTok)
 }
 
-func TestInvalidateBeatsReadInFlight(t *testing.T) {
-	isolateEnv(t)
-	f, _ := newFakeVault(t)
+func TestInvalidateIgnoresStaleRejection(t *testing.T) {
+	f, c, _ := setup(t)
+	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	c.Invalidate(testName, setupTok)
+	got, err := c.Token(t.Context(), testName)
+	if err != nil || got != "sk-ant-oat01-rotated" {
+		t.Fatalf("Token() = %q, %v", got, err)
+	}
+	if _, reads := f.counts(); reads != 1 {
+		t.Errorf("reads = %d, want 1: a rejection of an older token must not evict the newer one", reads)
+	}
+}
+
+func TestInvalidateBurstReadsOnce(t *testing.T) {
+	f, c, _ := setup(t)
 	f.put(testName, map[string]any{"oauth_token": setupTok})
-	var hold atomic.Bool
-	arrived := make(chan struct{}, 1)
-	release := make(chan struct{})
-	// a held read answers with the secret as it was when the read arrived
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	const n = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for range n {
+		wg.Go(func() {
+			c.Invalidate(testName, setupTok)
+			if got, err := c.Token(context.Background(), testName); err != nil || got != "sk-ant-oat01-rotated" {
+				errs <- fmt.Errorf("Token() = %q, %v", got, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2: %d rejections of one token must share one re-read", reads, n)
+	}
+}
+
+// heldVault fronts f; while hold is set, a KV read answers with the secret as
+// it was when the read arrived, once release closes.
+func heldVault(t *testing.T, f *fakeVault) (url string, hold *atomic.Bool, arrived <-chan struct{}, release chan struct{}) {
+	t.Helper()
+	hold = new(atomic.Bool)
+	arr := make(chan struct{}, 1)
+	release = make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !hold.Load() || r.Method != http.MethodGet {
 			f.ServeHTTP(w, r)
@@ -1430,7 +1473,7 @@ func TestInvalidateBeatsReadInFlight(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		f.ServeHTTP(rec, r)
-		arrived <- struct{}{}
+		arr <- struct{}{}
 		select {
 		case <-release:
 		case <-r.Context().Done():
@@ -1441,11 +1484,20 @@ func TestInvalidateBeatsReadInFlight(t *testing.T) {
 		_, _ = w.Write(rec.Body.Bytes())
 	}))
 	t.Cleanup(srv.Close)
-	c, _ := newClient(t, testConfig(t, srv.URL), nil)
+	return srv.URL, hold, arr, release
+}
+
+func TestInvalidateBeatsReadInFlight(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	url, hold, arrived, release := heldVault(t, f)
+	c, clk := newClient(t, testConfig(t, url), nil)
 	if _, err := c.Token(t.Context(), testName); err != nil {
 		t.Fatal(err)
 	}
-	c.Invalidate(testName)
+	clk.advance(6 * time.Minute)
 
 	hold.Store(true)
 	old := make(chan string, 1)
@@ -1456,7 +1508,7 @@ func TestInvalidateBeatsReadInFlight(t *testing.T) {
 	<-arrived
 	hold.Store(false)
 	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
-	c.Invalidate(testName)
+	c.Invalidate(testName, setupTok)
 
 	got, err := c.Token(t.Context(), testName)
 	if err != nil || got != "sk-ant-oat01-rotated" {
@@ -1473,5 +1525,34 @@ func TestInvalidateBeatsReadInFlight(t *testing.T) {
 	}
 	if _, reads := f.counts(); reads != 3 {
 		t.Errorf("reads = %d, want 3", reads)
+	}
+}
+
+func TestInvalidateLeavesReadInFlightAlone(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	url, hold, arrived, release := heldVault(t, f)
+	c, _ := newClient(t, testConfig(t, url), nil)
+
+	hold.Store(true)
+	first := make(chan string, 1)
+	go func() {
+		v, _ := c.Token(context.Background(), testName)
+		first <- v
+	}()
+	<-arrived
+	hold.Store(false)
+	c.Invalidate(testName, setupTok)
+	close(release)
+	if v := <-first; v != "sk-ant-oat01-rotated" {
+		t.Fatalf("in-flight caller got %q", v)
+	}
+	waitIdle(t, c)
+	if got, err := c.Token(t.Context(), testName); err != nil || got != "sk-ant-oat01-rotated" {
+		t.Fatalf("Token() = %q, %v", got, err)
+	}
+	if _, reads := f.counts(); reads != 1 {
+		t.Errorf("reads = %d, want 1: the read in flight must have filled the cache", reads)
 	}
 }

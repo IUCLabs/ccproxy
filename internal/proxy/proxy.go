@@ -33,6 +33,7 @@ const (
 	DefaultCooldown      = time.Minute
 	DefaultMaxCooldown   = time.Hour
 	DefaultMaxReplayBody = 16 << 20
+	DefaultReplayBudget  = 64 << 20
 )
 
 // errRetry tells the error handler that the attempt is to be repeated on
@@ -72,9 +73,9 @@ type TokenSource interface {
 
 // TokenInvalidator is implemented by a TokenSource that caches tokens; the
 // proxy drops a subscription's token when the upstream rejects it, so a
-// rotated one is read at once.
+// rotated one is read at once. rejected is the token the upstream refused.
 type TokenInvalidator interface {
-	Invalidate(subscription string)
+	Invalidate(subscription, rejected string)
 }
 
 // Options tune failover. Zero fields take the defaults.
@@ -88,6 +89,9 @@ type Options struct {
 	// be retried on another subscription; larger ones are never retried, and
 	// a negative value retries only requests without a body.
 	MaxReplayBody int64
+	// ReplayBudget caps the bytes buffered for retries across all requests; a
+	// request that cannot reserve its body's bytes is streamed and never retried.
+	ReplayBudget int64
 	// Now replaces time.Now in tests.
 	Now func() time.Time
 }
@@ -101,6 +105,7 @@ type Proxy struct {
 	rp     *httputil.ReverseProxy
 	opts   Options
 	cool   *cooldowns
+	budget *budget
 }
 
 type attemptCtxKey struct{}
@@ -112,8 +117,10 @@ type attempt struct {
 	order     []Subscription
 	retryable bool
 	w         *trackingWriter
-	// next is set when the request is to be repeated on that subscription.
-	next *Subscription
+	replay    *replay
+	// next and nextToken are set when the request is to be repeated on that subscription.
+	next      *Subscription
+	nextToken string
 }
 
 // New returns a Proxy that forwards to upstream, an http or https base URL.
@@ -134,10 +141,13 @@ func New(upstream string, auth Authenticator, tokens TokenSource, log *slog.Logg
 	if opts.MaxReplayBody == 0 {
 		opts.MaxReplayBody = DefaultMaxReplayBody
 	}
+	if opts.ReplayBudget <= 0 {
+		opts.ReplayBudget = DefaultReplayBudget
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	p := &Proxy{auth: auth, tokens: tokens, log: log, opts: opts, cool: newCooldowns(opts.Now)}
+	p := &Proxy{auth: auth, tokens: tokens, log: log, opts: opts, cool: newCooldowns(opts.Now), budget: &budget{max: opts.ReplayBudget}}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
@@ -188,67 +198,107 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
 		return
 	}
-	body, rest, err := readBody(r, p.opts.MaxReplayBody)
-	if err != nil {
-		if r.Context().Err() == nil {
-			p.log.Info("reading request body failed", "path", r.URL.Path, "err", err)
-			WriteError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
-		}
-		return
-	}
 	order := rendezvous(principal.Subscriptions, selectionKey(r.Header, principal))
-	tw := &trackingWriter{ResponseWriter: w}
-	sub := p.cool.pick(order)
-	for first := true; ; first = false {
-		token, err := p.tokens.Token(r.Context(), sub.Name)
+	var rb *replay
+	var rest io.ReadCloser
+	if len(order) > 1 {
+		rb, rest, err = readBody(r, p.opts.MaxReplayBody, p.budget)
 		if err != nil {
-			p.log.Error("subscription token unavailable", "path", r.URL.Path, "subscription", sub, "err", err)
-			WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
+			if r.Context().Err() == nil {
+				p.log.Info("reading request body failed", "path", r.URL.Path, "err", err)
+				WriteError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
+			}
 			return
 		}
-		a := &attempt{sub: sub, token: token, order: order, retryable: first && rest == nil, w: tw}
+		defer rb.release()
+	}
+	sub, token, ok := p.token(r.Context(), order, p.cool.pick(order), true)
+	if !ok {
+		if r.Context().Err() != nil {
+			p.log.Info("client cancelled", "path", r.URL.Path)
+			return
+		}
+		p.log.Error("no subscription token available", "path", r.URL.Path)
+		WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
+		return
+	}
+	tw := &trackingWriter{ResponseWriter: w}
+	for first := true; ; first = false {
+		a := &attempt{sub: sub, token: token, order: order, retryable: first && rb != nil, w: tw, replay: rb}
 		req := r.WithContext(context.WithValue(r.Context(), attemptCtxKey{}, a))
 		switch {
 		case rest != nil:
 			req.Body = rest
-		case len(body) == 0:
+		case rb == nil:
+		case len(rb.buf) == 0:
 			req.Body, req.ContentLength = http.NoBody, 0
 		default:
-			req.Body, req.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+			req.Body, req.ContentLength = &replayBody{r: bytes.NewReader(rb.buf)}, int64(len(rb.buf))
 		}
 		p.rp.ServeHTTP(tw, req)
 		if a.next == nil {
 			return
 		}
 		p.log.Info("retrying on another subscription", "path", r.URL.Path, "from", sub, "to", *a.next)
-		sub = *a.next
+		sub, token = *a.next, a.nextToken
 	}
+}
+
+// token returns the token of sub or, when that read fails, of the next
+// subscription in order not cooling down, cooling each one that fails.
+func (p *Proxy) token(ctx context.Context, order []Subscription, sub Subscription, ok bool) (Subscription, string, bool) {
+	for range order {
+		if !ok {
+			break
+		}
+		tok, err := p.tokens.Token(ctx, sub.Name)
+		if err == nil {
+			return sub, tok, true
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		p.log.Warn("subscription token unavailable", "subscription", sub, "cooldown", p.opts.Cooldown, "err", err)
+		p.cool.set(sub.Alias, p.opts.Cooldown)
+		sub, ok = p.cool.next(order, sub.Alias)
+	}
+	return Subscription{}, "", false
 }
 
 // inspect cools the attempt's subscription on a 401 or a unified-limit 429
 // and, while nothing has reached the client, has the request retried once on
-// the next subscription that is not cooling down.
+// the next subscription that is not cooling down and can supply a token.
 func (p *Proxy) inspect(resp *http.Response) error {
 	a := resp.Request.Context().Value(attemptCtxKey{}).(*attempt)
+	if p.retry(resp, a) {
+		return errRetry
+	}
+	a.replay.release()
+	return nil
+}
+
+func (p *Proxy) retry(resp *http.Response, a *attempt) bool {
 	d, ok := p.cooldownFor(resp)
 	if !ok {
-		return nil
+		return false
 	}
 	p.cool.set(a.sub.Alias, d)
 	if resp.StatusCode == http.StatusUnauthorized {
 		if inv, ok := p.tokens.(TokenInvalidator); ok {
-			inv.Invalidate(a.sub.Name)
+			inv.Invalidate(a.sub.Name, a.token)
 		}
 	}
 	p.log.Warn("subscription cooling down", "subscription", a.sub, "status", resp.StatusCode, "cooldown", d)
 	if !a.retryable || a.w.wrote {
-		return nil
+		return false
 	}
-	if next, ok := p.cool.next(a.order, a.sub.Alias); ok {
-		a.next = &next
-		return errRetry
+	next, ok := p.cool.next(a.order, a.sub.Alias)
+	next, tok, ok := p.token(resp.Request.Context(), a.order, next, ok)
+	if !ok {
+		return false
 	}
-	return nil
+	a.next, a.nextToken = &next, tok
+	return true
 }
 
 func (p *Proxy) reject(w http.ResponseWriter, r *http.Request, reason string) {

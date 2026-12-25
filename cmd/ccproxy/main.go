@@ -28,6 +28,8 @@ import (
 
 var version = "dev"
 
+var _ proxy.TokenInvalidator = (*vault.Client)(nil)
+
 var errNoKeySource = errors.New("no key source configured")
 
 func main() {
@@ -138,7 +140,7 @@ func newServeCmd() *cobra.Command {
 }
 
 func proxyOptions(f config.Failover) proxy.Options {
-	o := proxy.Options{Cooldown: f.Cooldown, MaxCooldown: f.MaxCooldown, MaxReplayBody: f.MaxBodyBytes}
+	o := proxy.Options{Cooldown: f.Cooldown, MaxCooldown: f.MaxCooldown, MaxReplayBody: f.MaxBodyBytes, ReplayBudget: f.BodyBudgetBytes}
 	if o.MaxReplayBody == 0 {
 		o.MaxReplayBody = -1
 	}

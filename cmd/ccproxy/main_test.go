@@ -528,8 +528,8 @@ func TestProxyOptionsZeroBodyDisablesBuffering(t *testing.T) {
 	if got := proxyOptions(f).MaxReplayBody; got >= 0 {
 		t.Errorf("MaxReplayBody = %d for FAILOVER_MAX_BODY_BYTES=0, want negative so the proxy default does not apply", got)
 	}
-	f.MaxBodyBytes = 1024
-	if o := proxyOptions(f); o.MaxReplayBody != 1024 || o.Cooldown != time.Minute || o.MaxCooldown != time.Hour {
+	f.MaxBodyBytes, f.BodyBudgetBytes = 1024, 4096
+	if o := proxyOptions(f); o.MaxReplayBody != 1024 || o.ReplayBudget != 4096 || o.Cooldown != time.Minute || o.MaxCooldown != time.Hour {
 		t.Errorf("proxyOptions = %+v", o)
 	}
 }

@@ -268,15 +268,22 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 	return v[0], nil
 }
 
-// Invalidate drops the subscription's cached setup-token, so the next Token
-// call reads Vault; a read already in flight does not refill the cache.
-func (c *Client) Invalidate(subscription string) {
+// Invalidate drops the subscription's cached setup-token when it is rejected,
+// so the next Token call reads Vault and a read already in flight does not
+// refill the cache. A cache holding another token, or only a read in flight,
+// is left alone, so a burst of rejections causes one read and a late one
+// cannot evict a newer token.
+func (c *Client) Invalidate(subscription, rejected string) {
 	if store.ValidateSubscriptionName(subscription) != nil {
 		return
 	}
 	path := c.subscriptionPath(subscription)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	e, ok := c.cache[path]
+	if !ok || e.err != nil || len(e.values) == 0 || e.values[0] != rejected {
+		return
+	}
 	c.gens[path]++
 	delete(c.cache, path)
 	delete(c.reads, path)

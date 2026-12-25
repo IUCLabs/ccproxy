@@ -91,7 +91,8 @@ body; only the shutdown drain can end a stream early.
 | `OIDC_ADMIN_AUDIENCE` | `ccproxy-admin` | `aud` an admin API caller's identity token must carry; must differ from `OIDC_AUDIENCE` |
 | `SUBSCRIPTION_COOLDOWN` | `1m` | How long a subscription is skipped after an upstream 401, or a rate-limit 429 without a reset time; at least `1s` |
 | `SUBSCRIPTION_COOLDOWN_MAX` | `1h` | Longest cooldown, including one from a reset header; at least `SUBSCRIPTION_COOLDOWN` |
-| `FAILOVER_MAX_BODY_BYTES` | `16777216` | Largest request body buffered so the request can be retried on another subscription; `0` retries only requests without a body |
+| `FAILOVER_MAX_BODY_BYTES` | `16777216` | Largest request body buffered so the request can be retried on another subscription; `0` retries only requests without a body; at most `1073741824` |
+| `FAILOVER_BODY_BUDGET_BYTES` | `67108864` | Most request-body bytes buffered for retries at once across all requests; at least `FAILOVER_MAX_BODY_BYTES` |
 
 ### Database
 
@@ -164,8 +165,13 @@ If nothing has reached the client yet, a request that cooled its subscription
 is sent once more, to the next subscription in its rendezvous order that is
 not cooling; if there is none, or the retry fails too, the upstream's answer
 is passed through. To be resent, a request body is buffered in memory up to
-`FAILOVER_MAX_BODY_BYTES`; a larger body is streamed and never retried. A
-response that has started streaming is never retried. Cooldowns and retries
+`FAILOVER_MAX_BODY_BYTES`, and only while all buffered bodies fit in
+`FAILOVER_BODY_BUDGET_BYTES`; otherwise it is streamed and never retried. A
+body is not buffered when the role has one subscription, and is dropped once
+the request can no longer be retried. A response that has started streaming
+is never retried. If a subscription's setup-token cannot be read from Vault,
+that subscription cools for `SUBSCRIPTION_COOLDOWN` and the next one is used;
+a retry happens only if its target's token can be read. Cooldowns and retries
 are logged by alias, never by subscription name.
 
 ### Key exchange
