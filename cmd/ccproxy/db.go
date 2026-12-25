@@ -97,15 +97,28 @@ func openDBAttempt(cfg config.DB, creds dbCredentials, open func(context.Context
 }
 
 // dbError is a redacted driver error that still matches errDBAuth when the
-// database rejected the credentials.
+// database rejected the credentials, and the context error that cut it short.
 type dbError struct {
 	msg  string
 	auth bool
+	ctx  error
 }
 
 func (e *dbError) Error() string { return e.msg }
 
-func (e *dbError) Is(target error) bool { return e.auth && target == errDBAuth }
+func (e *dbError) Is(target error) bool {
+	return (e.auth && target == errDBAuth) || (e.ctx != nil && target == e.ctx)
+}
+
+func contextErr(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	}
+	return nil
+}
 
 // isAuthFailure reports SQLSTATE 28P01 (invalid_password) or 28000
 // (invalid_authorization_specification), which a new connection gets once the
@@ -117,7 +130,7 @@ func isAuthFailure(err error) bool {
 
 // redactErr classifies err before its text, and so its type, is replaced.
 func redactErr(err error, password string) error {
-	return &dbError{msg: redact(err, password), auth: isAuthFailure(err)}
+	return &dbError{msg: redact(err, password), auth: isAuthFailure(err), ctx: contextErr(err)}
 }
 
 // redactingStore strips the password it was opened with from errors.

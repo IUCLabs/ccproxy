@@ -68,7 +68,10 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			m := metrics.New()
+			var m *metrics.Metrics
+			if cfg.MetricsAddr != "" {
+				m = metrics.New()
+			}
 
 			if cfg.DB.Enabled() && cfg.DevConfigFile != "" {
 				return errors.New("DEV_CONFIG_FILE is for development without a database; unset it when DB_HOST is set")
@@ -147,8 +150,10 @@ func newServeCmd() *cobra.Command {
 					// deferred, so /metrics stays up through the drain
 					defer serveMetrics(ctx, metricsLn, m, log)()
 				}
-				if db != nil {
+				if db != nil && m != nil {
 					defer newDBGauges(db, m, log).start(ctx)()
+				}
+				if db != nil {
 					// deferred, so both stop after the server drains and before the store closes
 					defer used.Start(ctx)()
 					defer newKeyReaper(db.purger, cfg.Reaper, log).start(ctx)()

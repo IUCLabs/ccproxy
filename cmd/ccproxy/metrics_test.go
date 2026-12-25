@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +43,29 @@ func TestDBErrorsCounted(t *testing.T) {
 # HELP ccproxy_db_errors_total Failed database calls and opens.
 # TYPE ccproxy_db_errors_total counter
 ccproxy_db_errors_total 2
+`
+	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want), "ccproxy_db_errors_total"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestDBErrorsSkipRedactedCancellation(t *testing.T) {
+	s := &fakeStore{lookupErr: fmt.Errorf("query: %w", context.Canceled)}
+	o := newDBOpener(func(context.Context, bool) (dbStore, error) {
+		return &redactingStore{dbStore: s}, nil
+	}, discardLog())
+	m := metrics.New()
+	o.m = m
+	runToOpen(t, o)
+	defer o.Close()
+
+	if _, err := o.LookupKey(t.Context(), nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("LookupKey err = %v, want context.Canceled", err)
+	}
+	want := `
+# HELP ccproxy_db_errors_total Failed database calls and opens.
+# TYPE ccproxy_db_errors_total counter
+ccproxy_db_errors_total 0
 `
 	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want), "ccproxy_db_errors_total"); err != nil {
 		t.Error(err)
@@ -231,5 +255,56 @@ func listeningAddrs(t *testing.T, out *syncBuffer) (addr, metricsAddr string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no startup log within 10s:\n%s", out.String())
 		}
+	}
+}
+
+func TestServeMetricsOffForwardsAcceptEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		metricsAddr string
+		want        string
+	}{{"", "gzip"}, {"127.0.0.1:0", "identity"}} {
+		t.Run("METRICS_ADDR="+tc.metricsAddr, func(t *testing.T) {
+			const key = "sk-ccp-example"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, r.Header.Get("Accept-Encoding"))
+			}))
+			defer upstream.Close()
+			sum := sha256.Sum256([]byte(key))
+			dev := filepath.Join(t.TempDir(), "dev.json")
+			if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com","oauth_token":"sk-ant-oat01-example"},"key_sha256":["`+hex.EncodeToString(sum[:])+`"]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range map[string]string{
+				"LISTEN_ADDR": "127.0.0.1:0", "METRICS_ADDR": tc.metricsAddr, "UPSTREAM_URL": upstream.URL,
+				"DEV_CONFIG_FILE": dev, "VAULT_ADDR": "", "DB_HOST": "", "OIDC_ISSUER_URL": "",
+			} {
+				t.Setenv(k, v)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			var out syncBuffer
+			go func() { done <- runTo(ctx, &out, "serve") }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Errorf("serve: %v", err)
+				}
+			}()
+			addr, _ := listeningAddrs(t, &out)
+
+			req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5"}`))
+			req.Header.Set("X-Api-Key", key)
+			req.Header.Set("Accept-Encoding", "gzip")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if string(body) != tc.want {
+				t.Errorf("upstream saw Accept-Encoding %q, want %q", body, tc.want)
+			}
+		})
 	}
 }

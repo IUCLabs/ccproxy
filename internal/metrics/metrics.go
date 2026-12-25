@@ -421,6 +421,9 @@ func Identifier(s string) string {
 // Model returns id normalised by Model as a label value: itself while fewer
 // than MaxModels distinct values have been seen, else Other.
 func (m *Metrics) Model(id string) string {
+	if id == None || id == Other {
+		return id
+	}
 	v := Model(id)
 	if v == None || v == Other {
 		return v

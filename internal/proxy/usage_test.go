@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -691,17 +692,19 @@ func TestLateRequestBodyStreamCountedOK(t *testing.T) {
 
 func TestStoppedStreamClass(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		err    error
-		cancel bool
-		eof    bool
-		want   string
+		name    string
+		err     error
+		cancel  bool
+		eof     bool
+		errored bool
+		want    string
 	}{
-		{"client write failed", nil, false, false, metrics.ClassCancelled},
-		{"upstream cut", io.ErrUnexpectedEOF, false, false, metrics.ClassUpstreamError},
-		{"read cancelled", context.Canceled, false, false, metrics.ClassCancelled},
-		{"client gone", io.ErrUnexpectedEOF, true, false, metrics.ClassCancelled},
-		{"complete", nil, false, true, metrics.ClassOK},
+		{"client write failed", nil, false, false, false, metrics.ClassCancelled},
+		{"upstream cut", io.ErrUnexpectedEOF, false, false, false, metrics.ClassUpstreamError},
+		{"read cancelled", context.Canceled, false, false, false, metrics.ClassCancelled},
+		{"client gone", io.ErrUnexpectedEOF, true, false, false, metrics.ClassCancelled},
+		{"complete", nil, false, true, false, metrics.ClassOK},
+		{"error event, then client disconnects", nil, true, false, true, metrics.ClassUpstreamError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := metrics.New()
@@ -712,11 +715,50 @@ func TestStoppedStreamClass(t *testing.T) {
 				cancel()
 			}
 			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", nil)
-			o := &observation{meter: &meter{sink: &sseUsage{}, sse: true, eof: tc.eof, err: tc.err}}
+			o := &observation{meter: &meter{sink: &sseUsage{u: usage{errored: tc.errored}}, sse: true, eof: tc.eof, err: tc.err}}
 			p.observe(r, &trackingWriter{status: http.StatusOK}, o, time.Now())
 			if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": tc.want}); got != 1 {
 				t.Errorf("not counted as %s", tc.want)
 			}
 		})
+	}
+}
+
+func TestRequestWithoutModelLabelledNone(t *testing.T) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"model: Field required"}}`)
+	})
+	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"messages":[]}`))
+	req.Header.Set("X-Api-Key", goodKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 1 })
+	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"model": metrics.None}); got != 1 {
+		t.Error(`request without a model not labelled model="none"`)
+	}
+}
+
+func TestNoTokenIsUnavailable(t *testing.T) {
+	m := metrics.New()
+	p, err := New("http://127.0.0.1:1", metricAuth{}, stubTokens{err: errors.New("vault down")}, slog.New(slog.DiscardHandler), Options{Metrics: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5"}`))
+	req.Header.Set("X-Api-Key", goodKey)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": metrics.ClassUnavailable, "status": "503"}); got != 1 {
+		t.Error("request with no token not counted as unavailable")
 	}
 }

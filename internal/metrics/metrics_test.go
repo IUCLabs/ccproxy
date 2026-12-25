@@ -75,8 +75,15 @@ func TestClientCap(t *testing.T) {
 	if got := m.Client(""); got != None {
 		t.Errorf("empty client = %q, want %q", got, None)
 	}
-	if got := m.Client("bad client\n"); got != Other {
-		t.Errorf("malformed client = %q, want %q", got, Other)
+
+	m = New()
+	for _, c := range []string{"bad client\n", "user@example.com", "ns/sa@x", strings.Repeat("a", 129)} {
+		if got := m.Client(c); got != Other {
+			t.Errorf("malformed client %q = %q, want %q", c, got, Other)
+		}
+	}
+	if got := m.Client("ns/sa"); got != "ns/sa" {
+		t.Errorf("well-formed client = %q, want it kept", got)
 	}
 
 	m = New()

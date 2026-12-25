@@ -337,6 +337,8 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 	class := o.class
 	switch {
 	case class != "":
+	case u.errored:
+		class = metrics.ClassUpstreamError
 	case tw.status != 0 && o.meter != nil && !o.meter.eof:
 		// A stream that stopped without an upstream read error ended on a
 		// failed write to the client.
@@ -344,8 +346,6 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 		if o.meter.err != nil && !errors.Is(o.meter.err, context.Canceled) && r.Context().Err() == nil {
 			class = metrics.ClassUpstreamError
 		}
-	case u.errored:
-		class = metrics.ClassUpstreamError
 	default:
 		class = metrics.Class(tw.status)
 	}
