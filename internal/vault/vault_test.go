@@ -1459,6 +1459,19 @@ func TestInvalidateBurstReadsOnce(t *testing.T) {
 	}
 }
 
+// recv receives from ch, failing the test if nothing arrives in time.
+func recv[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting on a channel")
+	}
+	var zero T
+	return zero
+}
+
 // heldVault fronts f; while hold is set, a KV read answers with the secret as
 // it was when the read arrived, once release closes.
 func heldVault(t *testing.T, f *fakeVault) (url string, hold *atomic.Bool, arrived <-chan struct{}, release chan struct{}) {
@@ -1505,7 +1518,7 @@ func TestInvalidateBeatsReadInFlight(t *testing.T) {
 		v, _ := c.Token(context.Background(), testName)
 		old <- v
 	}()
-	<-arrived
+	recv(t, arrived)
 	hold.Store(false)
 	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
 	c.Invalidate(testName, setupTok)
@@ -1515,7 +1528,7 @@ func TestInvalidateBeatsReadInFlight(t *testing.T) {
 		t.Fatalf("Token() = %q, %v; want a new read, not the one in flight before Invalidate", got, err)
 	}
 	close(release)
-	if v := <-old; v != setupTok {
+	if v := recv(t, old); v != setupTok {
 		t.Errorf("in-flight caller got %q, want the value its read saw", v)
 	}
 	waitIdle(t, c)
@@ -1541,11 +1554,11 @@ func TestInvalidateLeavesReadInFlightAlone(t *testing.T) {
 		v, _ := c.Token(context.Background(), testName)
 		first <- v
 	}()
-	<-arrived
+	recv(t, arrived)
 	hold.Store(false)
 	c.Invalidate(testName, setupTok)
 	close(release)
-	if v := <-first; v != "sk-ant-oat01-rotated" {
+	if v := recv(t, first); v != "sk-ant-oat01-rotated" {
 		t.Fatalf("in-flight caller got %q", v)
 	}
 	waitIdle(t, c)
@@ -1628,23 +1641,23 @@ func TestInvalidatedFlightEndingKeepsNewerFlightShared(t *testing.T) {
 		defer close(old)
 		_, _ = c.Token(context.Background(), testName)
 	}()
-	relOld := <-arrived
+	relOld := recv(t, arrived)
 	c.Invalidate(testName, setupTok)
 	newer := make(chan struct{})
 	go func() {
 		defer close(newer)
 		_, _ = c.Token(context.Background(), testName)
 	}()
-	relNewer := <-arrived
+	relNewer := recv(t, arrived)
 	close(relOld)
-	<-old
+	recv(t, old)
 	hold.Store(false)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	_, _ = c.Token(ctx, testName)
 	close(relNewer)
-	<-newer
+	recv(t, newer)
 	waitIdle(t, c)
 	if _, reads := f.counts(); reads != 3 {
 		t.Errorf("reads = %d, want 3: a caller during the newer read must share it", reads)
