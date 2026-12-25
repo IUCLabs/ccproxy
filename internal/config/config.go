@@ -45,7 +45,9 @@ const DefaultDrainTimeout = 10 * time.Minute
 type Config struct {
 	ListenAddr string
 	// MetricsAddr serves /metrics on its own listener; empty disables it.
-	MetricsAddr   string
+	MetricsAddr string
+	// PricingFile optionally adds to or replaces the built-in model prices.
+	PricingFile   string
 	UpstreamURL   string
 	DevConfigFile string
 	// DrainTimeout bounds how long shutdown waits for requests in flight.
@@ -94,6 +96,7 @@ func Load() (Config, error) {
 		MetricsAddr:   DefaultMetricsAddr,
 		UpstreamURL:   getenv("UPSTREAM_URL", "https://api.anthropic.com"),
 		DevConfigFile: os.Getenv("DEV_CONFIG_FILE"),
+		PricingFile:   os.Getenv("PRICING_FILE"),
 		DrainTimeout:  DefaultDrainTimeout,
 		Vault: Vault{
 			Addr:              os.Getenv("VAULT_ADDR"),

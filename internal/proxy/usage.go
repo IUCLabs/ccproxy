@@ -25,6 +25,10 @@ type wireUsage struct {
 	OutputTokens  *int64 `json:"output_tokens"`
 	CacheCreation *int64 `json:"cache_creation_input_tokens"`
 	CacheRead     *int64 `json:"cache_read_input_tokens"`
+	CacheSplit    *struct {
+		Ephemeral5m *int64 `json:"ephemeral_5m_input_tokens"`
+		Ephemeral1h *int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
 }
 
 // usage accumulates a response's model and token usage. Later reports
@@ -45,10 +49,12 @@ func (u *usage) merge(model string, w *wireUsage) {
 		return
 	}
 	u.seen = true
-	for _, f := range []struct {
-		src *int64
-		dst *int64
-	}{{w.InputTokens, &u.u.Input}, {w.OutputTokens, &u.u.Output}, {w.CacheCreation, &u.u.CacheCreation}, {w.CacheRead, &u.u.CacheRead}} {
+	type field struct{ src, dst *int64 }
+	fields := []field{{w.InputTokens, &u.u.Input}, {w.OutputTokens, &u.u.Output}, {w.CacheCreation, &u.u.CacheCreation}, {w.CacheRead, &u.u.CacheRead}}
+	if c := w.CacheSplit; c != nil {
+		fields = append(fields, field{c.Ephemeral5m, &u.u.CacheWrite5m}, field{c.Ephemeral1h, &u.u.CacheWrite1h})
+	}
+	for _, f := range fields {
 		if f.src != nil {
 			*f.dst = *f.src
 		}

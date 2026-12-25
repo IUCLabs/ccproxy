@@ -81,6 +81,8 @@ type Metrics struct {
 
 	requests     *prometheus.CounterVec
 	tokens       *prometheus.CounterVec
+	cost         *prometheus.CounterVec
+	unpriced     *prometheus.CounterVec
 	duration     *prometheus.HistogramVec
 	ttfb         *prometheus.HistogramVec
 	streams      prometheus.Gauge
@@ -99,6 +101,7 @@ type Metrics struct {
 	windows *capped
 	models  *capped
 	cool    atomic.Pointer[func() map[string]time.Duration]
+	pricing atomic.Pointer[Pricing]
 
 	mu          sync.Mutex
 	activeRoles map[string]bool
@@ -119,6 +122,14 @@ func New() *Metrics {
 			Namespace: ns, Name: "tokens_total",
 			Help: "Tokens reported in upstream usage, by role, subscription alias, model family, client and type.",
 		}, []string{"role", "subscription", "model", "client", "type"}),
+		cost: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns, Name: "cost_usd_total",
+			Help: "Estimated USD cost of upstream usage at API list prices, by role, subscription alias, model family and client. An API-equivalent estimate: subscriptions are not billed per token.",
+		}, []string{"role", "subscription", "model", "client"}),
+		unpriced: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns, Name: "cost_unpriced_tokens_total",
+			Help: "Tokens of responses whose model has no price, so are missing from cost_usd_total, by model family.",
+		}, []string{"model"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: ns, Name: "request_duration_seconds",
 			Help:    "Time from receiving an authenticated request to the end of its response.",
@@ -179,10 +190,12 @@ func New() *Metrics {
 		activeRoles: map[string]bool{},
 		expirySubs:  map[string]bool{},
 	}
+	p := DefaultPricing()
+	m.pricing.Store(&p)
 	m.reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		m.requests, m.tokens, m.duration, m.ttfb, m.streams, m.keysIssued, m.keysActive,
+		m.requests, m.tokens, m.cost, m.unpriced, m.duration, m.ttfb, m.streams, m.keysIssued, m.keysActive,
 		m.keyCache, m.authRejected, m.rlUtil, m.rlRemaining, m.rlReset, m.tokenExpiry,
 		m.dbErrors, m.vaultErrors, cooldownCollector{m},
 	)
@@ -222,20 +235,49 @@ func (m *Metrics) ObserveRequest(r Request) {
 	}
 }
 
-// Usage is the token usage of one response.
+// Usage is the token usage of one response. CacheCreation is the total of
+// cache write tokens; CacheWrite5m and CacheWrite1h are its breakdown by
+// cache lifetime, when the upstream reports one.
 type Usage struct {
 	Input         int64
 	Output        int64
 	CacheCreation int64
 	CacheRead     int64
+	CacheWrite5m  int64
+	CacheWrite1h  int64
 }
 
-// AddTokens records u against the request's labels.
+func (u Usage) nonNegative() Usage {
+	return Usage{
+		Input: max(u.Input, 0), Output: max(u.Output, 0), CacheCreation: max(u.CacheCreation, 0),
+		CacheRead: max(u.CacheRead, 0), CacheWrite5m: max(u.CacheWrite5m, 0), CacheWrite1h: max(u.CacheWrite1h, 0),
+	}
+}
+
+func (u Usage) cacheWrites() int64 { return max(u.CacheCreation, u.CacheWrite5m+u.CacheWrite1h) }
+
+func (u Usage) total() int64 { return u.Input + u.Output + u.cacheWrites() + u.CacheRead }
+
+// SetPricing replaces the prices AddTokens estimates cost with.
+func (m *Metrics) SetPricing(p Pricing) {
+	if m != nil {
+		m.pricing.Store(&p)
+	}
+}
+
+// AddTokens records u, and its estimated cost, against the request's labels.
 func (m *Metrics) AddTokens(role, subscription, model, client string, u Usage) {
 	if m == nil {
 		return
 	}
 	l := []string{Identifier(role), Identifier(subscription), m.Model(model), m.Client(client)}
+	if price, ok := (*m.pricing.Load())[Model(model)]; ok {
+		if c := price.Cost(u); c > 0 {
+			m.cost.WithLabelValues(l...).Add(c)
+		}
+	} else if n := u.nonNegative().total(); n > 0 {
+		m.unpriced.WithLabelValues(l[2]).Add(float64(n))
+	}
 	for _, t := range []struct {
 		typ string
 		n   int64

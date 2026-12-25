@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -760,5 +761,47 @@ func TestNoTokenIsUnavailable(t *testing.T) {
 	}
 	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": metrics.ClassUnavailable, "status": "503"}); got != 1 {
 		t.Error("request with no token not counted as unavailable")
+	}
+}
+
+func TestCostFromJSONAndStream(t *testing.T) {
+	const stream = "event: message_start\n" +
+		`data: {"type":"message_start","message":{"model":"claude-opus-4-8","usage":{"input_tokens":1000,"cache_creation_input_tokens":3000,"cache_creation":{"ephemeral_5m_input_tokens":1000,"ephemeral_1h_input_tokens":2000},"cache_read_input_tokens":10000,"output_tokens":1}}}` + "\n\n" +
+		"event: message_delta\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":500}}` + "\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	const body = `{"model":"claude-fable-5-2","usage":{"input_tokens":200,"cache_creation_input_tokens":400,"cache_read_input_tokens":1000,"output_tokens":100}}`
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Header.Get("X-Stream") != "" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, stream)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	})
+	for _, s := range []bool{true, false} {
+		req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"messages":[]}`))
+		req.Header.Set("X-Api-Key", goodKey)
+		if s {
+			req.Header.Set("X-Stream", "1")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 2 })
+	for model, want := range map[string]float64{"claude-opus-4-8": 0.04875, "claude-fable-5-2": 0.0098} {
+		match := map[string]string{"model": model, "role": "agents", "subscription": "sub-a", "client": "ns/sa"}
+		if got := counterMatch(m, "ccproxy_cost_usd_total", match); math.Abs(got-want) > 1e-12 {
+			t.Errorf("%s cost = %v, want %v", model, got, want)
+		}
+	}
+	if got := counterValue(m, "ccproxy_cost_unpriced_tokens_total"); got != 0 {
+		t.Errorf("unpriced tokens = %v, want 0", got)
 	}
 }
