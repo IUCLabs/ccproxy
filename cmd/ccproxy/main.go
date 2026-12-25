@@ -53,6 +53,7 @@ func newRootCmd() *cobra.Command {
 	root.SetVersionTemplate("{{.Version}}\n")
 	root.AddCommand(newServeCmd())
 	root.AddCommand(newAdminCmd())
+	root.AddCommand(newKeyCmd())
 	return root
 }
 

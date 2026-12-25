@@ -217,6 +217,79 @@ never logged:
 
 Errors use the same JSON shape as the proxied API's.
 
+### Using ccproxy from a pod
+
+`ccproxy key` runs the exchange for a pod: it logs in to Vault with the pod's
+service-account token, reads an identity token and exchanges it for a key.
+
+| Command | Does |
+|---|---|
+| `ccproxy key print` | Prints the key, for `$(...)` |
+| `ccproxy key print --env` | Prints `export` lines for `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` |
+| `ccproxy key exec -- <command> [args...]` | Replaces itself with the command, those three variables set |
+| `ccproxy key install <dir>` | Copies its own binary to `<dir>/ccproxy`, so an init container can share it |
+
+`--role` overrides `CCPROXY_ROLE`, `--ttl` asks for another lifetime, capped
+at the role's `max_ttl`, and `--timeout` (default `30s`) bounds the three
+steps together. An error names the step that failed (`config`,
+`vault login`, `identity token` or `exchange`) and never holds a token or key.
+
+Both variables carry the key: Claude Code sends `ANTHROPIC_AUTH_TOKEN` as a
+bearer token, used without the interactive approval prompt an API key gets,
+while `--bare` mode and the Anthropic SDKs read `ANTHROPIC_API_KEY`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CCPROXY_URL` | required | ccproxy base URL; also becomes `ANTHROPIC_BASE_URL` |
+| `CCPROXY_ROLE` | required | ccproxy role to ask for |
+| `CCPROXY_OIDC_ROLE` | `ccproxy` | Vault identity token role, whose audience is `OIDC_AUDIENCE` |
+| `VAULT_ADDR` | required | Vault address; https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
+| `VAULT_TOKEN` | unset | Skips the login when set |
+| `VAULT_NAMESPACE` | unset | Vault namespace for the login, identity token and revoke requests |
+| `VAULT_K8S_MOUNT` | `kubernetes` | Kubernetes auth mount path |
+| `VAULT_K8S_ROLE` | `default` | Kubernetes auth role |
+| `VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/vault/token`, else `/var/run/secrets/kubernetes.io/serviceaccount/token` | Service-account JWT |
+
+`VAULT_CACERT` and the other Vault TLS variables apply to Vault only; ccproxy
+is reached with the system trust roots.
+
+The ccproxy image has no shell, so copy the binary into the Claude Code
+container with an init container and wrap the command:
+
+```yaml
+spec:
+  serviceAccountName: agent
+  initContainers:
+    - name: ccproxy
+      image: ghcr.io/iuclabs/ccproxy:<tag>
+      args: [key, install, /ccproxy]
+      volumeMounts: [{name: ccproxy, mountPath: /ccproxy}]
+  containers:
+    - name: claude
+      image: <claude-code-image>
+      command: [/ccproxy/ccproxy, key, exec, --, claude, -p, "..."]
+      env:
+        - {name: VAULT_ADDR, value: https://vault.example.com}
+        - {name: VAULT_K8S_ROLE, value: agent}
+        - {name: CCPROXY_URL, value: http://ccproxy.ccproxy.svc:8000}
+        - {name: CCPROXY_ROLE, value: agents}
+      volumeMounts:
+        - {name: ccproxy, mountPath: /ccproxy, readOnly: true}
+        - {name: vault-token, mountPath: /var/run/secrets/vault, readOnly: true}
+  volumes:
+    - name: ccproxy
+      emptyDir: {}
+    - name: vault-token
+      projected:
+        sources:
+          - serviceAccountToken: {path: token, audience: vault, expirationSeconds: 600}
+```
+
+A key is fetched once, at start, and lives for the role's `ttl` (or `--ttl`);
+a process that outlives it gets 401s and should be restarted. A shell can use
+`env=$(ccproxy key print --env) && eval "$env"` instead of `exec`; a bare
+`eval "$(...)"` succeeds even when the fetch fails.
+
 ### Admin API
 
 The admin API and the `ccproxy admin` CLI manage subscriptions, roles and
