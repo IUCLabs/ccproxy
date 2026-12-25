@@ -375,3 +375,41 @@ func TestRedirectsNotFollowed(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		want     string
+	}{
+		{"https://ccproxy.example.com", ""},
+		{"https://ccproxy.example.com/", ""},
+		{"https://ccproxy.example.com:8443/base", ""},
+		{"http://localhost:8080", ""},
+		{"http://LOCALHOST", ""},
+		{"http://127.0.0.1:1", ""},
+		{"http://127.0.0.2", ""},
+		{"http://[::1]:1", ""},
+		{"", "http or https URL"},
+		{"ccproxy.example.com", "http or https URL"},
+		{"ftp://ccproxy.example.com", "http or https URL"},
+		{"https://", "http or https URL"},
+		{"https://ccproxy.example.com?x=1", "http or https URL"},
+		{"https://ccproxy.example.com/?", "http or https URL"},
+		{"https://ccproxy.example.com#frag", "http or https URL"},
+		{"https://u:p@ccproxy.example.com", "must not contain userinfo"},
+		{"http://ccproxy.example.com", "must use https"},
+		{"http://10.0.0.1:8080", "must use https"},
+		{"http://[::ffff:10.0.0.1]", "must use https"},
+	} {
+		err := adminapi.ValidateEndpoint(tc.endpoint)
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("ValidateEndpoint(%q) = %v, want %q", tc.endpoint, err, tc.want)
+		}
+		c := &adminapi.Client{Endpoint: tc.endpoint, Token: token, HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("stop") }),
+		}}
+		if _, cerr := c.ListRoles(t.Context()); (err == nil) != (cerr != nil && !strings.Contains(cerr.Error(), "endpoint")) {
+			t.Errorf("client and ValidateEndpoint disagree on %q: %v vs %v", tc.endpoint, cerr, err)
+		}
+	}
+}
