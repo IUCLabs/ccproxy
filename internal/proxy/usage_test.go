@@ -533,7 +533,7 @@ func TestUpstreamBasePathIsMetered(t *testing.T) {
 	}
 }
 
-func TestRequestBodyRelayedAfterResponseHeaders(t *testing.T) {
+func TestLateRequestBodyStreamCountedOK(t *testing.T) {
 	split := strings.Index(sseStream, "event: content_block_start")
 	first, rest := sseStream[:split], sseStream[split:]
 	const reqBody = `{"model":"claude-sonnet-4-5","stream":true}`

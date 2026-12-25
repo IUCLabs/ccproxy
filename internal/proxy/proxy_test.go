@@ -252,6 +252,57 @@ func TestStreamsEventsWithoutBuffering(t *testing.T) {
 	expectLine(t, lines, "event: message_stop")
 }
 
+func TestRequestBodyRelayedAfterResponseHeaders(t *testing.T) {
+	const first, rest = "event: message_start\ndata: {}\n\n", "event: message_stop\ndata: {}\n\n"
+	const reqBody = `{"model":"claude-sonnet-4-5","stream":true}`
+	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, first)
+		w.(http.Flusher).Flush()
+		b, err := io.ReadAll(r.Body)
+		if err != nil || string(b) != reqBody {
+			t.Errorf("upstream read body %q, %v", b, err)
+			return
+		}
+		_, _ = io.WriteString(w, rest)
+	}, stubAuth{}, stubTokens{})
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, f.proxyURL+"/v1/messages", pr)
+	req.Header.Set("X-Api-Key", goodKey)
+	gotFirst := make(chan struct{})
+	go func() {
+		_, _ = io.WriteString(pw, reqBody[:10])
+		select {
+		case <-gotFirst:
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+			return
+		}
+		_, _ = io.WriteString(pw, reqBody[10:])
+		_ = pw.Close()
+	}()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	got := make([]byte, len(first))
+	if _, err := io.ReadFull(resp.Body, got); err != nil {
+		t.Fatal(err)
+	}
+	close(gotFirst)
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got)+string(tail) != first+rest {
+		t.Fatalf("client got %q, want the whole stream", string(got)+string(tail))
+	}
+}
+
 func TestClientCancelReachesUpstream(t *testing.T) {
 	cancelled := make(chan struct{})
 	f := newFixture(t, func(w http.ResponseWriter, r *http.Request) {
