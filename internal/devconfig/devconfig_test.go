@@ -38,13 +38,13 @@ func TestLoadAuthenticatesAndReturnsToken(t *testing.T) {
 	}
 
 	p, err := s.Authenticate(t.Context(), key)
-	if err != nil || p.Subscription != "user@example.com" {
+	if err != nil || len(p.Subscriptions) != 1 || p.Subscriptions[0] != (proxy.Subscription{Alias: DevAlias, Name: "user@example.com"}) {
 		t.Fatalf("Authenticate = %+v, %v", p, err)
 	}
 	if _, err := s.Authenticate(t.Context(), key+"x"); !errors.Is(err, proxy.ErrInvalidKey) {
 		t.Errorf("wrong key: err = %v, want ErrInvalidKey", err)
 	}
-	if tok, err := s.Token(t.Context(), p.Subscription); err != nil || tok != "sk-ant-oat01-x" {
+	if tok, err := s.Token(t.Context(), p.Subscriptions[0].Name); err != nil || tok != "sk-ant-oat01-x" {
 		t.Errorf("Token = %q, %v", tok, err)
 	}
 	if _, err := s.Token(t.Context(), "other@example.com"); err == nil {
@@ -93,7 +93,7 @@ func TestLoadWithoutTokenAuthenticatesOnly(t *testing.T) {
 	if s.HasToken() {
 		t.Error("HasToken() = true without oauth_token")
 	}
-	if p, err := s.Authenticate(t.Context(), key); err != nil || p.Subscription != "user@example.com" {
+	if p, err := s.Authenticate(t.Context(), key); err != nil || len(p.Subscriptions) != 1 || p.Subscriptions[0].Name != "user@example.com" {
 		t.Errorf("Authenticate = %+v, %v", p, err)
 	}
 	if _, err := s.Token(t.Context(), "user@example.com"); err == nil {

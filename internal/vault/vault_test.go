@@ -1396,3 +1396,82 @@ func TestHTTPClientRejectsSkipVerifyWithoutOptIn(t *testing.T) {
 		t.Errorf("with VAULT_ALLOW_INSECURE_HTTP: HTTPClient() = %v", err)
 	}
 }
+
+func TestInvalidateRereadsAtOnce(t *testing.T) {
+	f, c, _ := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	c.Invalidate(testName)
+	got, err := c.Token(t.Context(), testName)
+	if err != nil || got != "sk-ant-oat01-rotated" {
+		t.Fatalf("Token() after Invalidate = %q, %v; want the rotated token within the TTL", got, err)
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2", reads)
+	}
+	c.Invalidate("bad/name")
+}
+
+func TestInvalidateBeatsReadInFlight(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	var hold atomic.Bool
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	// a held read answers with the secret as it was when the read arrived
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hold.Load() || r.Method != http.MethodGet {
+			f.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		f.ServeHTTP(rec, r)
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	c, _ := newClient(t, testConfig(t, srv.URL), nil)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	c.Invalidate(testName)
+
+	hold.Store(true)
+	old := make(chan string, 1)
+	go func() {
+		v, _ := c.Token(context.Background(), testName)
+		old <- v
+	}()
+	<-arrived
+	hold.Store(false)
+	f.put(testName, map[string]any{"oauth_token": "sk-ant-oat01-rotated"})
+	c.Invalidate(testName)
+
+	got, err := c.Token(t.Context(), testName)
+	if err != nil || got != "sk-ant-oat01-rotated" {
+		t.Fatalf("Token() = %q, %v; want a new read, not the one in flight before Invalidate", got, err)
+	}
+	close(release)
+	if v := <-old; v != setupTok {
+		t.Errorf("in-flight caller got %q, want the value its read saw", v)
+	}
+	waitIdle(t, c)
+	got, err = c.Token(t.Context(), testName)
+	if err != nil || got != "sk-ant-oat01-rotated" {
+		t.Errorf("Token() after the old read finished = %q, %v; it must not have refilled the cache", got, err)
+	}
+	if _, reads := f.counts(); reads != 3 {
+		t.Errorf("reads = %d, want 3", reads)
+	}
+}

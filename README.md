@@ -89,6 +89,9 @@ body; only the shutdown drain can end a stream early.
 | `OIDC_ISSUER_URL` | unset | Issuer of callers' Vault identity tokens, such as `https://vault.example.com/v1/identity/oidc`; its JWKS checks each token's signature. Set it to serve key exchange; needs `DB_HOST`. Fetched with the TLS settings of the `VAULT_*` client variables such as `VAULT_CACERT`. Must be https unless `VAULT_ALLOW_INSECURE_HTTP=true` |
 | `OIDC_AUDIENCE` | `ccproxy` | `aud` a caller's identity token must carry |
 | `OIDC_ADMIN_AUDIENCE` | `ccproxy-admin` | `aud` an admin API caller's identity token must carry; must differ from `OIDC_AUDIENCE` |
+| `SUBSCRIPTION_COOLDOWN` | `1m` | How long a subscription is skipped after an upstream 401, or a rate-limit 429 without a reset time; at least `1s` |
+| `SUBSCRIPTION_COOLDOWN_MAX` | `1h` | Longest cooldown, including one from a reset header; at least `SUBSCRIPTION_COOLDOWN` |
+| `FAILOVER_MAX_BODY_BYTES` | `16777216` | Largest request body buffered so the request can be retried on another subscription; `0` retries only requests without a body |
 
 ### Database
 
@@ -116,9 +119,9 @@ closed in the background once its connections in use are returned.
 With `DB_HOST` set, a request's key must start with `sk-ccp-`; its SHA-256 is
 looked up in the store. The key must be neither revoked nor expired and its
 role must exist. A role lists subscriptions by alias, never by name, so a
-subscription's name can change without touching its roles. The request uses
-the first of the role's subscriptions that is enabled; a role without an
-enabled subscription gets a 503. Each replica caches an accepted key for 30
+subscription's name can change without touching its roles. A role without an
+enabled subscription gets a 503; see
+[Subscription selection and failover](#subscription-selection-and-failover). Each replica caches an accepted key for 30
 seconds and a rejected one for 5 seconds, so a revocation takes effect within
 30 seconds. A cached key past its expiry is rejected without a lookup.
 
@@ -136,6 +139,34 @@ drain, each replica writes the latest time per key to the store's
 failed write is retried on the next flush; one after the drain is logged as
 lost. Each replica holds at most 100,000 keys between flushes; uses of further
 keys are dropped and logged.
+
+### Subscription selection and failover
+
+A request goes to one of its role's enabled subscriptions, picked by a
+rendezvous hash of its `x-claude-code-session-id` header, or of the key's
+subject and client name when the header is absent. Every replica picks the
+same subscription for a session, which keeps the upstream prompt cache warm,
+and disabling a subscription moves only the sessions that were on it. The
+role's order does not matter.
+
+An upstream 401, or a 429 carrying any `anthropic-ratelimit-unified-*`
+header, cools that subscription on the replica that saw it: new requests skip
+it, by alias, until the cooldown ends. A 429 sets the cooldown from
+`anthropic-ratelimit-unified-reset` (Unix seconds), else `retry-after`, else
+`SUBSCRIPTION_COOLDOWN`; a 401 always uses `SUBSCRIPTION_COOLDOWN`. Every
+cooldown is capped at `SUBSCRIPTION_COOLDOWN_MAX`. A 401 also drops the
+subscription's cached setup-token, so a rotated one is read from Vault at
+once. A 429 without those headers is not a subscription limit: it is passed
+through and cools nothing. When every subscription is cooling, the one whose
+cooldown ends first is tried anyway.
+
+If nothing has reached the client yet, a request that cooled its subscription
+is sent once more, to the next subscription in its rendezvous order that is
+not cooling; if there is none, or the retry fails too, the upstream's answer
+is passed through. To be resent, a request body is buffered in memory up to
+`FAILOVER_MAX_BODY_BYTES`; a larger body is streamed and never retried. A
+response that has started streaming is never retried. Cooldowns and retries
+are logged by alias, never by subscription name.
 
 ### Key exchange
 
@@ -201,7 +232,8 @@ the token's lease, or after a 403, at most once every 30 seconds. A denied or
 rejected login is not retried by requests for 30 seconds. A subscription's
 setup-token is read from
 `<VAULT_KV_MOUNT>/data/<VAULT_SUBSCRIPTIONS_PATH>/<name>`, with the name
-escaped in the URL, and cached for `VAULT_CACHE_TTL`.
+escaped in the URL, and cached for `VAULT_CACHE_TTL`, or until the upstream
+answers 401 for it.
 
 While Vault is unreachable, slow (past `VAULT_REQUEST_TIMEOUT`), rate-limiting
 or answering 5xx, including during login, a cached secret is served for up to

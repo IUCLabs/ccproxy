@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IUCLabs/ccproxy/internal/config"
 	"github.com/IUCLabs/ccproxy/internal/server"
 )
 
@@ -519,5 +520,16 @@ func TestServeStaysUpWhileDatabaseDown(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "example-password") {
 		t.Errorf("log holds the password: %s", out.String())
+	}
+}
+
+func TestProxyOptionsZeroBodyDisablesBuffering(t *testing.T) {
+	f := config.Failover{Cooldown: time.Minute, MaxCooldown: time.Hour}
+	if got := proxyOptions(f).MaxReplayBody; got >= 0 {
+		t.Errorf("MaxReplayBody = %d for FAILOVER_MAX_BODY_BYTES=0, want negative so the proxy default does not apply", got)
+	}
+	f.MaxBodyBytes = 1024
+	if o := proxyOptions(f); o.MaxReplayBody != 1024 || o.Cooldown != time.Minute || o.MaxCooldown != time.Hour {
+		t.Errorf("proxyOptions = %+v", o)
 	}
 }
