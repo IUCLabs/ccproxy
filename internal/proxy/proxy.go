@@ -151,7 +151,11 @@ func New(upstream string, auth Authenticator, tokens TokenSource, log *slog.Logg
 	p.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			rewriteHeaders(pr.Out.Header, pr.In.Context().Value(attemptCtxKey{}).(*attempt).token)
+			a := pr.In.Context().Value(attemptCtxKey{}).(*attempt)
+			rewriteHeaders(pr.Out.Header, a.token)
+			if a.replay != nil {
+				pr.Out.Header.Del("Expect")
+			}
 		},
 		ModifyResponse: p.inspect,
 		Transport:      newTransport(ResponseHeaderTimeout),
@@ -211,6 +215,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer rb.release()
+		if rest != nil {
+			defer func() { _ = rest.Close() }()
+		}
 	}
 	sub, token, ok := p.token(r.Context(), order, p.cool.pick(order), true)
 	if !ok {

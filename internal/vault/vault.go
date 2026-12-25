@@ -5,6 +5,7 @@ package vault
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -54,6 +55,8 @@ const (
 	// minReloginAge is the least time between two re-logins triggered by a 403.
 	minReloginAge = 30 * time.Second
 	maxBackoff    = 30 * time.Second
+	// reinvalidateAfter is how long a rejected setup-token, read again from Vault unchanged, is kept before another rejection evicts it.
+	reinvalidateAfter = 5 * time.Second
 	// idleRefresh is the re-login interval for a token without a lease.
 	idleRefresh = time.Hour
 )
@@ -78,6 +81,8 @@ type Client struct {
 	reads     map[string]*readFlight
 	// gens counts Invalidate calls per path, so a read begun before one does not repopulate the cache.
 	gens map[string]uint64
+	// evicted is the hash of the setup-token Invalidate last evicted per path, and when.
+	evicted map[string]eviction
 	// loginErr is the last denied or rejected login, remembered until loginErrAt+deniedTTL.
 	loginErr   error
 	loginErrAt time.Time
@@ -85,6 +90,11 @@ type Client struct {
 	deniedReloginAt time.Time
 	// deniedReloginErr is the unavailable error that re-login ended with, else nil.
 	deniedReloginErr error
+}
+
+type eviction struct {
+	sum [sha256.Size]byte
+	at  time.Time
 }
 
 // entry is a cached secret, or a denial when err is set.
@@ -176,7 +186,7 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}, reads: map[string]*readFlight{}, gens: map[string]uint64{}}, nil
+	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}, reads: map[string]*readFlight{}, gens: map[string]uint64{}, evicted: map[string]eviction{}}, nil
 }
 
 // envConfig reads the standard VAULT_* client environment, refusing
@@ -272,7 +282,9 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 // so the next Token call reads Vault and a read already in flight does not
 // refill the cache. A cache holding another token, or only a read in flight,
 // is left alone, so a burst of rejections causes one read and a late one
-// cannot evict a newer token.
+// cannot evict a newer token. A token evicted and read back unchanged is kept
+// for reinvalidateAfter, so a dead token Vault still holds costs at most one
+// read per window.
 func (c *Client) Invalidate(subscription, rejected string) {
 	if store.ValidateSubscriptionName(subscription) != nil {
 		return
@@ -284,6 +296,11 @@ func (c *Client) Invalidate(subscription, rejected string) {
 	if !ok || e.err != nil || len(e.values) == 0 || e.values[0] != rejected {
 		return
 	}
+	sum, now := sha256.Sum256([]byte(rejected)), c.now()
+	if ev, ok := c.evicted[path]; ok && ev.sum == sum && now.Sub(ev.at) < reinvalidateAfter {
+		return
+	}
+	c.evicted[path] = eviction{sum: sum, at: now}
 	c.gens[path]++
 	delete(c.cache, path)
 	delete(c.reads, path)

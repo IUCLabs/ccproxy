@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -713,4 +716,165 @@ func TestReadBodyLimitDoesNotOverflow(t *testing.T) {
 		t.Fatalf("readBody = %v, %v, %v; want the whole body buffered", rb, rest, err)
 	}
 	rb.release()
+}
+
+// failFirst answers 401 to the first subscription of order() and 200 to the other.
+func failFirst(w http.ResponseWriter, tok string) {
+	if tok == tokenOf(order()[0]) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	_, _ = io.WriteString(w, "{}")
+}
+
+func TestExpectContinueStillRetries(t *testing.T) {
+	pl := newPool(t, Options{}, failFirst)
+	body := strings.Repeat("x", 2<<10)
+	req, _ := http.NewRequest(http.MethodPost, pl.url+"/v1/messages", strings.NewReader(body))
+	req.Header.Set("X-Api-Key", goodKey)
+	req.Header.Set(SessionHeader, session)
+	req.Header.Set("Expect", "100-continue")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want 200 from the second subscription", resp.StatusCode)
+	}
+	if hits := pl.seen(); len(hits) != 2 || hits[1].body != body {
+		t.Errorf("upstream hits = %d, want 2, the retry carrying the body", len(hits))
+	}
+}
+
+func TestStalledBodyHoldsOnlyReceivedBytes(t *testing.T) {
+	const limit = 2 << 20
+	pl := newPool(t, Options{MaxReplayBody: limit, ReplayBudget: limit}, failFirst)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(pl.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, err = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: x\r\nX-Api-Key: %s\r\nContent-Length: %d\r\n\r\n0123456789", goodKey, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for pl.p.budget.inUse() != 10 {
+		if time.Now().After(deadline) {
+			t.Fatalf("budget in use = %d, want the 10 bytes received", pl.p.budget.inUse())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if code, _, _ := pl.post(t, "{}"); code != http.StatusOK {
+		t.Errorf("status = %d, want 200: a stalled body must not stop other requests being retried", code)
+	}
+	if n := len(pl.seen()); n != 2 {
+		t.Errorf("upstream hits = %d, want 2", n)
+	}
+}
+
+func TestChunkedOverLimitStreamsAndReleases(t *testing.T) {
+	pl := newPool(t, Options{MaxReplayBody: 8}, failFirst)
+	body := strings.Repeat("x", 100)
+	req, _ := http.NewRequest(http.MethodPost, pl.url+"/v1/messages", io.MultiReader(strings.NewReader(body)))
+	req.Header.Set("X-Api-Key", goodKey)
+	req.Header.Set(SessionHeader, session)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want the 401 passed through", resp.StatusCode)
+	}
+	if hits := pl.seen(); len(hits) != 1 || hits[0].body != body {
+		t.Errorf("hits = %+v; want one carrying the whole body", hits)
+	}
+	if n := pl.p.budget.inUse(); n != 0 {
+		t.Errorf("budget in use after the request = %d, want 0", n)
+	}
+}
+
+func chunked(body io.Reader) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/", body)
+	r.ContentLength = -1
+	return r
+}
+
+func TestReadBodyOverLimitHoldsPrefixUntilSent(t *testing.T) {
+	b := &budget{max: 1 << 20}
+	_, rest, err := readBody(chunked(strings.NewReader(strings.Repeat("x", 20))), 8, b)
+	if err != nil || rest == nil {
+		t.Fatalf("readBody = %v, %v; want the body streamed", rest, err)
+	}
+	if n := b.inUse(); n != 9 {
+		t.Errorf("budget in use while the prefix is held = %d, want 9", n)
+	}
+	if _, err := rest.Read(make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if n := b.inUse(); n != 9 {
+		t.Errorf("budget in use with part of the prefix sent = %d, want 9", n)
+	}
+	got, err := io.ReadAll(rest)
+	if err != nil || len(got) != 16 {
+		t.Fatalf("rest of body = %d bytes, %v; want 16", len(got), err)
+	}
+	if n := b.inUse(); n != 0 {
+		t.Errorf("budget in use once the prefix is sent = %d, want 0", n)
+	}
+
+	_, rest, _ = readBody(chunked(strings.NewReader(strings.Repeat("x", 20))), 8, b)
+	_ = rest.Close()
+	_ = rest.Close()
+	if n := b.inUse(); n != 0 {
+		t.Errorf("budget in use after closing an unsent body = %d, want 0", n)
+	}
+}
+
+func TestReadBodyBudgetRunsOutMidBody(t *testing.T) {
+	b := &budget{max: 4}
+	rb, rest, err := readBody(chunked(iotest.OneByteReader(strings.NewReader("abcdef"))), 100, b)
+	if err != nil || rb != nil || rest == nil {
+		t.Fatalf("readBody = %v, %v, %v; want the body streamed", rb, rest, err)
+	}
+	if n := b.inUse(); n != 4 {
+		t.Errorf("budget in use = %d, want the 4 bytes reserved before it ran out", n)
+	}
+	got, err := io.ReadAll(rest)
+	if err != nil || string(got) != "abcdef" {
+		t.Errorf("body = %q, %v; want it whole", got, err)
+	}
+	if n := b.inUse(); n != 0 {
+		t.Errorf("budget in use after the body was sent = %d, want 0", n)
+	}
+}
+
+func TestReadBodyErrorReleases(t *testing.T) {
+	b := &budget{max: 1 << 20}
+	boom := errors.New("boom")
+	_, _, err := readBody(chunked(io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(boom))), 100, b)
+	if !errors.Is(err, boom) {
+		t.Fatalf("readBody err = %v, want boom", err)
+	}
+	if n := b.inUse(); n != 0 {
+		t.Errorf("budget in use after a read error = %d, want 0", n)
+	}
+}
+
+func TestReadBodyReservesWhatWasRead(t *testing.T) {
+	b := &budget{max: 1 << 20}
+	r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat("x", 100)))
+	rb, rest, err := readBody(r, 1<<10, b)
+	if err != nil || rest != nil || rb == nil || len(rb.buf) != 100 {
+		t.Fatalf("readBody = %v, %v, %v; want the body buffered", rb, rest, err)
+	}
+	if n := b.inUse(); n != 100 {
+		t.Errorf("budget in use = %d, want 100", n)
+	}
+	rb.release()
+	if n := b.inUse(); n != 0 {
+		t.Errorf("budget in use after release = %d, want 0", n)
+	}
 }

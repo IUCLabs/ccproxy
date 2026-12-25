@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -230,10 +229,15 @@ func (b *replayBody) Close() error {
 	return nil
 }
 
-// readBody buffers a request body of at most limit bytes, reserved from b, so
-// it can be sent again. A body over limit, or one whose bytes b cannot spare,
-// comes back as rest, which can be sent only once. A negative limit buffers
-// only empty bodies.
+// readChunk bounds each read while buffering, so the budget grows with the
+// bytes actually received.
+const readChunk = 32 << 10
+
+// readBody buffers a request body of at most limit bytes, reserving from b
+// only the bytes received, so it can be sent again. A body over limit, or one
+// whose bytes b cannot spare, comes back as rest, which can be sent only once
+// and holds the reservation of its buffered prefix until that is consumed or
+// closed. A negative limit buffers only empty bodies.
 func readBody(r *http.Request, limit int64, b *budget) (rb *replay, rest io.ReadCloser, err error) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return &replay{buf: []byte{}}, nil, nil
@@ -241,31 +245,66 @@ func readBody(r *http.Request, limit int64, b *budget) (rb *replay, rest io.Read
 	if limit < 0 || r.ContentLength > limit {
 		return nil, r.Body, nil
 	}
-	want := r.ContentLength
-	if want < 0 {
-		want = limit
+	var buf []byte
+	for {
+		k := int64(readChunk)
+		if left := limit - int64(len(buf)); left < k {
+			k = left + 1
+		}
+		buf = slices.Grow(buf, int(k))
+		n, rerr := r.Body.Read(buf[len(buf) : len(buf)+int(k)])
+		if rerr != nil && rerr != io.EOF {
+			b.release(int64(len(buf)))
+			return nil, nil, rerr
+		}
+		if !b.reserve(int64(n)) {
+			return nil, newPrefixBody(buf[:len(buf)+n], int64(len(buf)), b, r.Body), nil
+		}
+		buf = buf[:len(buf)+n]
+		if int64(len(buf)) > limit {
+			return nil, newPrefixBody(buf, int64(len(buf)), b, r.Body), nil
+		}
+		if rerr == io.EOF {
+			return &replay{buf: buf, reserved: int64(len(buf)), budget: b}, nil, nil
+		}
 	}
-	if !b.reserve(want) {
-		return nil, r.Body, nil
+}
+
+// prefixBody sends a buffered prefix and then the rest of a body that could
+// not be buffered whole, holding the prefix's reservation until it is sent.
+type prefixBody struct {
+	mu     sync.Mutex
+	prefix []byte
+	res    replay
+	body   io.ReadCloser
+}
+
+func newPrefixBody(prefix []byte, reserved int64, b *budget, body io.ReadCloser) *prefixBody {
+	return &prefixBody{prefix: prefix, res: replay{reserved: reserved, budget: b}, body: body}
+}
+
+func (p *prefixBody) Read(buf []byte) (int, error) {
+	p.mu.Lock()
+	if len(p.prefix) > 0 {
+		n := copy(buf, p.prefix)
+		p.prefix = p.prefix[n:]
+		if len(p.prefix) == 0 {
+			p.prefix = nil
+			p.res.release()
+		}
+		p.mu.Unlock()
+		return n, nil
 	}
-	read := limit
-	if read < math.MaxInt64 {
-		read++
-	}
-	buf, err := io.ReadAll(io.LimitReader(r.Body, read))
-	if err != nil {
-		b.release(want)
-		return nil, nil, err
-	}
-	if int64(len(buf)) > limit {
-		b.release(want)
-		return nil, struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}, nil
-	}
-	b.release(want - int64(len(buf)))
-	return &replay{buf: buf, reserved: int64(len(buf)), budget: b}, nil, nil
+	p.mu.Unlock()
+	return p.body.Read(buf)
+}
+
+func (p *prefixBody) Close() error {
+	p.mu.Lock()
+	p.prefix = nil
+	p.res.release()
+	p.mu.Unlock()
+	return p.body.Close()
 }
 
 // trackingWriter records whether anything reached the client, after which a

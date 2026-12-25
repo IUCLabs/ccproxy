@@ -1556,3 +1556,97 @@ func TestInvalidateLeavesReadInFlightAlone(t *testing.T) {
 		t.Errorf("reads = %d, want 1: the read in flight must have filled the cache", reads)
 	}
 }
+
+func TestInvalidateDeadTokenReadsOncePerWindow(t *testing.T) {
+	f, c, clk := setup(t)
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		c.Invalidate(testName, setupTok)
+		if got, err := c.Token(t.Context(), testName); err != nil || got != setupTok {
+			t.Fatalf("Token() = %q, %v", got, err)
+		}
+	}
+	if _, reads := f.counts(); reads != 2 {
+		t.Errorf("reads = %d, want 2: a token Vault still holds is re-read once per window", reads)
+	}
+	clk.advance(reinvalidateAfter)
+	c.Invalidate(testName, setupTok)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	if _, reads := f.counts(); reads != 3 {
+		t.Errorf("reads = %d, want 3 after the window", reads)
+	}
+}
+
+// queuedVault fronts f; while hold is set, each KV read arrives on the
+// returned channel and is answered when the channel it carries is closed.
+func queuedVault(t *testing.T, f *fakeVault) (url string, hold *atomic.Bool, arrived <-chan chan struct{}) {
+	t.Helper()
+	hold = new(atomic.Bool)
+	arr := make(chan chan struct{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !hold.Load() || r.Method != http.MethodGet {
+			f.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		f.ServeHTTP(rec, r)
+		release := make(chan struct{})
+		arr <- release
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, hold, arr
+}
+
+func TestInvalidatedFlightEndingKeepsNewerFlightShared(t *testing.T) {
+	isolateEnv(t)
+	f, _ := newFakeVault(t)
+	f.set(func(f *fakeVault) { f.lease = 86400 })
+	f.put(testName, map[string]any{"oauth_token": setupTok})
+	url, hold, arrived := queuedVault(t, f)
+	c, clk := newClient(t, testConfig(t, url), nil)
+	if _, err := c.Token(t.Context(), testName); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(2 * time.Hour)
+
+	hold.Store(true)
+	old := make(chan struct{})
+	go func() {
+		defer close(old)
+		_, _ = c.Token(context.Background(), testName)
+	}()
+	relOld := <-arrived
+	c.Invalidate(testName, setupTok)
+	newer := make(chan struct{})
+	go func() {
+		defer close(newer)
+		_, _ = c.Token(context.Background(), testName)
+	}()
+	relNewer := <-arrived
+	close(relOld)
+	<-old
+	hold.Store(false)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, _ = c.Token(ctx, testName)
+	close(relNewer)
+	<-newer
+	waitIdle(t, c)
+	if _, reads := f.counts(); reads != 3 {
+		t.Errorf("reads = %d, want 3: a caller during the newer read must share it", reads)
+	}
+}
