@@ -170,6 +170,9 @@ func New(upstream string, auth Authenticator, tokens TokenSource, log *slog.Logg
 			if a.replay != nil {
 				pr.Out.Header.Del("Expect")
 			}
+			if a.obs.metered {
+				pr.Out.Header.Set("Accept-Encoding", "identity")
+			}
 		},
 		ModifyResponse: p.inspect,
 		Transport:      newTransport(ResponseHeaderTimeout),
@@ -223,7 +226,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tw := &trackingWriter{ResponseWriter: w}
-	o := &observation{principal: principal}
+	o := &observation{principal: principal, metered: p.opts.Metrics != nil && r.URL.Path == meteredPath}
 	defer p.observe(r, tw, o, start)
 	order := rendezvous(principal.Subscriptions, selectionKey(r.Header, principal))
 	var rb *replay
@@ -265,6 +268,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		WriteError(tw, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
 		return
 	}
+	// Otherwise writing the response headers closes the request body under the
+	// transport still forwarding it, which then drops the upstream connection.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	for first := true; ; first = false {
 		a := &attempt{sub: sub, token: token, order: order, retryable: first && rb != nil, w: tw, replay: rb, obs: o}
 		req := r.WithContext(context.WithValue(r.Context(), attemptCtxKey{}, a))
@@ -296,6 +302,8 @@ type observation struct {
 	requestModel string
 	capture      *prefixCapture
 	meter        *meter
+	// metered is set when the response's usage is to be read.
+	metered bool
 	// class, if set, overrides the class derived from the status.
 	class string
 }
@@ -322,10 +330,13 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 	class := o.class
 	switch {
 	case class != "":
-	case tw.status != 0 && o.meter != nil && !o.meter.eof && r.Context().Err() != nil:
-		class = metrics.ClassCancelled
 	case tw.status != 0 && o.meter != nil && !o.meter.eof:
-		class = metrics.ClassUpstreamError
+		// A stream that stopped without an upstream read error ended on a
+		// failed write to the client.
+		class = metrics.ClassCancelled
+		if o.meter.err != nil && !errors.Is(o.meter.err, context.Canceled) && r.Context().Err() == nil {
+			class = metrics.ClassUpstreamError
+		}
 	default:
 		class = metrics.Class(tw.status)
 	}
@@ -334,13 +345,13 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 		ttfb = tw.first.Sub(start)
 	}
 	role := o.principal.Role
+	if u.seen {
+		m.AddTokens(role, o.subscription, model, o.principal.ClientName, u.u)
+	}
 	m.ObserveRequest(metrics.Request{
 		Role: role, Subscription: o.subscription, Model: model,
 		Status: tw.status, Class: class, Duration: time.Since(start), TTFB: ttfb,
 	})
-	if u.seen {
-		m.AddTokens(role, o.subscription, model, o.principal.ClientName, u.u)
-	}
 }
 
 // token returns the token of sub or, when that read fails, of the next
@@ -375,7 +386,7 @@ func (p *Proxy) inspect(resp *http.Response) error {
 	}
 	a.replay.release()
 	if p.opts.Metrics != nil {
-		if a.obs.meter = newMeter(resp); a.obs.meter != nil && a.obs.meter.sse {
+		if a.obs.meter = newMeter(resp, a.obs.metered); a.obs.meter != nil && a.obs.meter.sse {
 			p.opts.Metrics.StreamStarted()
 		}
 	}

@@ -164,13 +164,18 @@ func (j *jsonUsage) result() usage {
 	return u
 }
 
+// meteredPath is the inbound path whose responses carry usage.
+const meteredPath = "/v1/messages"
+
 // meter passes a response body through unchanged, feeding each chunk to sink
-// as it is read, and notes whether the body was read to its end.
+// as it is read, and notes whether the body was read to its end or the first
+// error reading it.
 type meter struct {
 	io.ReadCloser
 	sink usageSink
 	sse  bool
 	eof  bool
+	err  error
 }
 
 func (m *meter) Read(p []byte) (int, error) {
@@ -178,16 +183,19 @@ func (m *meter) Read(p []byte) (int, error) {
 	if n > 0 {
 		m.sink.write(p[:n])
 	}
-	if err == io.EOF {
+	switch {
+	case err == io.EOF:
 		m.eof = true
+	case err != nil && m.err == nil:
+		m.err = err
 	}
 	return n, err
 }
 
-// newMeter wraps resp's body when it is a successful, uncompressed message
-// response whose usage can be read; otherwise it returns nil.
-func newMeter(resp *http.Response) *meter {
-	if resp.StatusCode != http.StatusOK || resp.Request.URL.Path != "/v1/messages" || resp.Body == nil || resp.Body == http.NoBody {
+// newMeter wraps resp's body when it is a successful, uncompressed response
+// to a metered request whose usage can be read; otherwise it returns nil.
+func newMeter(resp *http.Response, metered bool) *meter {
+	if !metered || resp.StatusCode != http.StatusOK || resp.Body == nil || resp.Body == http.NoBody {
 		return nil
 	}
 	if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {

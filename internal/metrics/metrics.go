@@ -62,6 +62,9 @@ const MaxClients = 200
 
 const maxWindows = 16
 
+// MaxModels caps the distinct model label values per process.
+const MaxModels = 32
+
 // UnifiedPrefix starts the upstream's subscription rate-limit headers.
 const UnifiedPrefix = "anthropic-ratelimit-unified-"
 
@@ -94,6 +97,7 @@ type Metrics struct {
 
 	clients *capped
 	windows *capped
+	models  *capped
 	cool    atomic.Pointer[func() map[string]time.Duration]
 
 	mu          sync.Mutex
@@ -171,6 +175,7 @@ func New() *Metrics {
 		}, []string{"reason"}),
 		clients:     newCapped(MaxClients),
 		windows:     newCapped(maxWindows),
+		models:      newCapped(MaxModels),
 		activeRoles: map[string]bool{},
 		expirySubs:  map[string]bool{},
 	}
@@ -209,7 +214,7 @@ func (m *Metrics) ObserveRequest(r Request) {
 	if m == nil {
 		return
 	}
-	role, sub, model := Identifier(r.Role), Identifier(r.Subscription), Model(r.Model)
+	role, sub, model := Identifier(r.Role), Identifier(r.Subscription), m.Model(r.Model)
 	m.requests.WithLabelValues(role, sub, model, status(r.Status), class(r.Class)).Inc()
 	m.duration.WithLabelValues(role, sub, model).Observe(r.Duration.Seconds())
 	if r.TTFB > 0 {
@@ -230,7 +235,7 @@ func (m *Metrics) AddTokens(role, subscription, model, client string, u Usage) {
 	if m == nil {
 		return
 	}
-	l := []string{Identifier(role), Identifier(subscription), Model(model), m.Client(client)}
+	l := []string{Identifier(role), Identifier(subscription), m.Model(model), m.Client(client)}
 	for _, t := range []struct {
 		typ string
 		n   int64
@@ -411,6 +416,16 @@ func Identifier(s string) string {
 		return s
 	}
 	return Other
+}
+
+// Model returns id normalised by Model as a label value: itself while fewer
+// than MaxModels distinct values have been seen, else Other.
+func (m *Metrics) Model(id string) string {
+	v := Model(id)
+	if v == None || v == Other {
+		return v
+	}
+	return m.models.value(v)
 }
 
 var modelFamilies = map[string]bool{"opus": true, "sonnet": true, "haiku": true, "fable": true}

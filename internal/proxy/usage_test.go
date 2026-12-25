@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"io"
 	"log/slog"
@@ -138,25 +139,32 @@ func (metricAuth) Authenticate(_ context.Context, key string) (Principal, error)
 	return Principal{}, ErrInvalidKey
 }
 
-func newMetricProxy(t *testing.T, upstream http.HandlerFunc) (*metrics.Metrics, string) {
+func newMetricProxy(t *testing.T, upstream http.HandlerFunc) (*metrics.Metrics, string, *http.Client) {
+	t.Helper()
+	return newMetricProxyAt(t, "", upstream)
+}
+
+// newMetricProxyAt forwards to an upstream URL ending in basePath. The client
+// it returns is the proxy server's own, closed with it.
+func newMetricProxyAt(t *testing.T, basePath string, upstream http.HandlerFunc) (*metrics.Metrics, string, *http.Client) {
 	t.Helper()
 	up := httptest.NewServer(upstream)
 	t.Cleanup(up.Close)
 	m := metrics.New()
-	p, err := New(up.URL, metricAuth{}, stubTokens{}, slog.New(slog.DiscardHandler), Options{Metrics: m})
+	p, err := New(up.URL+basePath, metricAuth{}, stubTokens{}, slog.New(slog.DiscardHandler), Options{Metrics: m})
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(p)
 	t.Cleanup(srv.Close)
-	return m, srv.URL
+	return m, srv.URL, srv.Client()
 }
 
 func TestStreamPassesThroughUnbufferedAndCountsUsage(t *testing.T) {
 	split := strings.Index(sseStream, "event: content_block_start")
 	first, rest := sseStream[:split], sseStream[split:]
 	release := make(chan struct{})
-	m, url := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Utilization", "0.25")
 		_, _ = io.WriteString(w, first)
@@ -174,7 +182,7 @@ func TestStreamPassesThroughUnbufferedAndCountsUsage(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5","stream":true}`))
 	req.Header.Set("X-Api-Key", goodKey)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +241,7 @@ ccproxy_subscription_ratelimit_utilization{subscription="sub-a",window="5h"} 0.2
 }
 
 func TestJSONResponseUsageAndRequestModelFallback(t *testing.T) {
-	m, url := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		if r.Header.Get("X-Fail") != "" {
@@ -249,7 +257,7 @@ func TestJSONResponseUsageAndRequestModelFallback(t *testing.T) {
 		if fail {
 			req.Header.Set("X-Fail", "1")
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +281,7 @@ ccproxy_requests_total{class="ok",model="claude-haiku-4-5",role="agents",status=
 }
 
 func TestAuthRejectedReasons(t *testing.T) {
-	m, url := newMetricProxy(t, func(http.ResponseWriter, *http.Request) {
+	m, url, client := newMetricProxy(t, func(http.ResponseWriter, *http.Request) {
 		t.Error("rejected request reached upstream")
 	})
 	for _, key := range []string{"", "sk-ccp-bad", "sk-ccp-nosub", "sk-ccp-down"} {
@@ -281,7 +289,7 @@ func TestAuthRejectedReasons(t *testing.T) {
 		if key != "" {
 			req.Header.Set("X-Api-Key", key)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -345,7 +353,7 @@ func TestCooldownAndFailoverMetricsUseAliases(t *testing.T) {
 
 func TestClientCancelledMidStream(t *testing.T) {
 	started := make(chan struct{})
-	m, url := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, sseStream[:strings.Index(sseStream, "event: content_block_start")])
 		w.(http.Flusher).Flush()
@@ -355,7 +363,7 @@ func TestClientCancelledMidStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-5"}`))
 	req.Header.Set("X-Api-Key", goodKey)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +455,7 @@ func waitFor(t *testing.T, cond func() bool) {
 }
 
 func TestUpstreamCutMidStreamIsUpstreamError(t *testing.T) {
-	m, url := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, sseStream[:strings.Index(sseStream, "event: content_block_start")])
 		w.(http.Flusher).Flush()
@@ -455,7 +463,7 @@ func TestUpstreamCutMidStreamIsUpstreamError(t *testing.T) {
 	})
 	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-5"}`))
 	req.Header.Set("X-Api-Key", goodKey)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,5 +472,151 @@ func TestUpstreamCutMidStreamIsUpstreamError(t *testing.T) {
 	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 1 })
 	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": metrics.ClassUpstreamError, "status": "200"}); got != 1 {
 		t.Error("stream cut by the upstream not counted as upstream_error")
+	}
+}
+
+func TestGzipAskingClientIsMetered(t *testing.T) {
+	const body = `{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":3,"output_tokens":4}}`
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			_, _ = io.WriteString(w, body)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_, _ = io.WriteString(zw, body)
+		_ = zw.Close()
+	})
+	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-1","messages":[]}`))
+	req.Header.Set("X-Api-Key", goodKey)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ce := resp.Header.Get("Content-Encoding"); ce != "" || string(got) != body {
+		t.Fatalf("client got Content-Encoding %q body %q, want the plain body", ce, got)
+	}
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 1 })
+	if got := counterMatch(m, "ccproxy_tokens_total", map[string]string{"model": "claude-haiku-4-5"}); got != 7 {
+		t.Errorf("tokens{model=claude-haiku-4-5} = %v, want 7", got)
+	}
+}
+
+func TestUpstreamBasePathIsMetered(t *testing.T) {
+	m, url, client := newMetricProxyAt(t, "/anthropic", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path != "/anthropic/v1/messages" {
+			t.Errorf("upstream path = %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"claude-haiku-4-5","usage":{"input_tokens":3,"output_tokens":4}}`)
+	})
+	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5"}`))
+	req.Header.Set("X-Api-Key", goodKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 1 })
+	if got := counterValue(m, "ccproxy_tokens_total"); got != 7 {
+		t.Errorf("tokens = %v, want 7", got)
+	}
+}
+
+func TestRequestBodyRelayedAfterResponseHeaders(t *testing.T) {
+	split := strings.Index(sseStream, "event: content_block_start")
+	first, rest := sseStream[:split], sseStream[split:]
+	const reqBody = `{"model":"claude-sonnet-4-5","stream":true}`
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, first)
+		w.(http.Flusher).Flush()
+		b, err := io.ReadAll(r.Body)
+		if err != nil || string(b) != reqBody {
+			t.Errorf("upstream read body %q, %v", b, err)
+			return
+		}
+		_, _ = io.WriteString(w, rest)
+	})
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/messages", pr)
+	req.Header.Set("X-Api-Key", goodKey)
+	gotFirst := make(chan struct{})
+	go func() {
+		_, _ = io.WriteString(pw, reqBody[:10])
+		select {
+		case <-gotFirst:
+		case <-ctx.Done():
+			_ = pw.CloseWithError(ctx.Err())
+			return
+		}
+		_, _ = io.WriteString(pw, reqBody[10:])
+		_ = pw.Close()
+	}()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	got := make([]byte, len(first))
+	if _, err := io.ReadFull(resp.Body, got); err != nil {
+		t.Fatal(err)
+	}
+	close(gotFirst)
+	tail, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got)+string(tail) != sseStream {
+		t.Fatal("stream bytes changed in transit")
+	}
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 1 })
+	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": metrics.ClassOK}); got != 1 {
+		t.Error("relayed stream not counted as ok")
+	}
+}
+
+func TestStoppedStreamClass(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		cancel bool
+		eof    bool
+		want   string
+	}{
+		{"client write failed", nil, false, false, metrics.ClassCancelled},
+		{"upstream cut", io.ErrUnexpectedEOF, false, false, metrics.ClassUpstreamError},
+		{"read cancelled", context.Canceled, false, false, metrics.ClassCancelled},
+		{"client gone", io.ErrUnexpectedEOF, true, false, metrics.ClassCancelled},
+		{"complete", nil, false, true, metrics.ClassOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := metrics.New()
+			p := &Proxy{opts: Options{Metrics: m}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", nil)
+			o := &observation{meter: &meter{sink: &sseUsage{}, sse: true, eof: tc.eof, err: tc.err}}
+			p.observe(r, &trackingWriter{status: http.StatusOK}, o, time.Now())
+			if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": tc.want}); got != 1 {
+				t.Errorf("not counted as %s", tc.want)
+			}
+		})
 	}
 }

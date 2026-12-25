@@ -91,6 +91,44 @@ func TestClientCap(t *testing.T) {
 	}
 }
 
+func TestModelCap(t *testing.T) {
+	m := New()
+	var models []string
+	for a := 1; a <= 9 && len(models) < MaxModels; a++ {
+		for b := 0; b <= 9 && len(models) < MaxModels; b++ {
+			models = append(models, fmt.Sprintf("claude-opus-%d-%d", a, b))
+		}
+	}
+	for _, id := range models {
+		if got := m.Model(id + "-20250101"); got != id {
+			t.Fatalf("model %q = %q, want %q", id, got, id)
+		}
+	}
+	if got := m.Model("claude-haiku-9-9"); got != Other {
+		t.Errorf("model past the cap = %q, want %q", got, Other)
+	}
+	if got := m.Model(models[0]); got != models[0] {
+		t.Errorf("seen model after cap = %q, want it kept", got)
+	}
+	if got := m.Model(""); got != None {
+		t.Errorf("empty model = %q, want %q", got, None)
+	}
+
+	m = New()
+	for a := 1; a <= 9; a++ {
+		for b := 0; b <= 9; b++ {
+			m.ObserveRequest(Request{Role: "r", Subscription: "s", Model: fmt.Sprintf("claude-sonnet-%d-%d", a, b), Status: 200, Class: ClassOK})
+			m.AddTokens("r", "s", fmt.Sprintf("claude-sonnet-%d-%d", a, b), "ns/sa", Usage{Input: 1})
+		}
+	}
+	if n := testutil.CollectAndCount(m.requests); n != MaxModels+1 {
+		t.Errorf("requests series = %d, want %d", n, MaxModels+1)
+	}
+	if n := testutil.CollectAndCount(m.tokens); n != MaxModels+1 {
+		t.Errorf("tokens series = %d, want %d", n, MaxModels+1)
+	}
+}
+
 func TestClass(t *testing.T) {
 	for code, want := range map[int]string{
 		0: ClassCancelled, 200: ClassOK, 304: ClassOK, 400: ClassClientError, 401: ClassAuth, 403: ClassAuth,
