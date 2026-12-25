@@ -229,6 +229,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
 		return
 	}
+	// Otherwise writing the response headers closes the request body under the
+	// transport still forwarding it, which then drops the upstream connection.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	tw := &trackingWriter{ResponseWriter: w}
 	for first := true; ; first = false {
 		a := &attempt{sub: sub, token: token, order: order, retryable: first && rb != nil, w: tw, replay: rb}
