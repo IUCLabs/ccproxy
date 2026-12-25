@@ -160,9 +160,9 @@ cooldown is capped at `SUBSCRIPTION_COOLDOWN_MAX`. A 401 also drops the
 subscription's cached setup-token, so a rotated one is read from Vault at
 once. Any other 429, such as one without those headers or with status
 `allowed` or `allowed_warning`, is not a subscription limit: it is passed
-through and cools nothing. When every subscription is cooling, the one whose
-cooldown ends first is tried anyway, and if its setup-token cannot be read,
-the next whose cooldown ends first.
+through and cools nothing. When no subscription that is not cooling can
+supply a setup-token, the one whose cooldown ends first is tried anyway, and
+if its setup-token cannot be read, the next whose cooldown ends first.
 
 If nothing has reached the client yet, a request that cooled its subscription
 is sent once more, to the next subscription in its rendezvous order that is
