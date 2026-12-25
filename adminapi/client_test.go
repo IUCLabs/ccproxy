@@ -317,10 +317,42 @@ func TestBadEndpoint(t *testing.T) {
 	for _, ep := range []string{"", "ccproxy.example.com", "ftp://ccproxy.example.com", "http://", "https://",
 		"https://ccproxy.example.com?x=1", "https://ccproxy.example.com/?", "https://ccproxy.example.com#frag",
 		"https://u:p@ccproxy.example.com", "http://ccproxy.example.com", "http://10.0.0.1:8080", "http://[::ffff:10.0.0.1]"} {
-		c := &adminapi.Client{Endpoint: ep, Token: token}
-		if _, err := c.ListRoles(t.Context()); err == nil || !strings.Contains(err.Error(), "endpoint") {
-			t.Errorf("endpoint %q: err = %v", ep, err)
+		want := "endpoint"
+		if strings.Contains(ep, "@") {
+			want = "userinfo"
 		}
+		c := &adminapi.Client{Endpoint: ep, Token: token}
+		if _, err := c.ListRoles(t.Context()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("endpoint %q: err = %v, want %q", ep, err, want)
+		}
+	}
+}
+
+func TestNilHTTPClientUsesDefaultClient(t *testing.T) {
+	var hits int
+	var mu sync.Mutex
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+	orig := http.DefaultClient.Transport
+	t.Cleanup(func() { http.DefaultClient.Transport = orig })
+	http.DefaultClient.Transport = srv.Client().Transport
+
+	c := &adminapi.Client{Endpoint: srv.URL, Token: token}
+	_, err := c.ListRoles(t.Context())
+	var apiErr *adminapi.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusTemporaryRedirect {
+		t.Fatalf("err = %#v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("%d requests reached the server, want 1", hits)
+	}
+	if http.DefaultClient.CheckRedirect != nil {
+		t.Fatal("http.DefaultClient's CheckRedirect was changed")
 	}
 }
 
