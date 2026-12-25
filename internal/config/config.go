@@ -49,6 +49,7 @@ type Config struct {
 	DB           DB
 	Reaper       Reaper
 	OIDC         OIDC
+	Failover     Failover
 }
 
 // DB configures the Postgres store; an empty Host disables it. The username
@@ -139,6 +140,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := c.loadOIDC(); err != nil {
+		return Config{}, err
+	}
+	if err := c.loadFailover(); err != nil {
 		return Config{}, err
 	}
 	return c, nil

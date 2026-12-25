@@ -32,7 +32,7 @@ func (s stubAuth) Authenticate(_ context.Context, key string) (Principal, error)
 	if key != goodKey {
 		return Principal{}, ErrInvalidKey
 	}
-	return Principal{Subscription: subName}, nil
+	return Principal{Subscriptions: []Subscription{{Alias: "sub-a", Name: subName}}, Client: "ent-1"}, nil
 }
 
 type stubTokens struct{ err error }
@@ -62,7 +62,7 @@ func newFixture(t *testing.T, upstream http.HandlerFunc, auth Authenticator, tok
 	}))
 	t.Cleanup(up.Close)
 	logs := &syncBuffer{}
-	p, err := New(up.URL, auth, tokens, slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	p, err := New(up.URL, auth, tokens, slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestUpstreamUnreachable(t *testing.T) {
 	up := httptest.NewServer(http.NotFoundHandler())
 	up.Close()
 	logs := &syncBuffer{}
-	p, err := New(up.URL, stubAuth{}, stubTokens{}, slog.New(slog.NewJSONHandler(logs, nil)))
+	p, err := New(up.URL, stubAuth{}, stubTokens{}, slog.New(slog.NewJSONHandler(logs, nil)), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestUpstreamHeaderTimeout(t *testing.T) {
 	defer up.Close()
 	defer close(stall)
 	logs := &syncBuffer{}
-	p, err := New(up.URL, stubAuth{}, stubTokens{}, slog.New(slog.NewJSONHandler(logs, nil)))
+	p, err := New(up.URL, stubAuth{}, stubTokens{}, slog.New(slog.NewJSONHandler(logs, nil)), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestUpstreamHeaderTimeout(t *testing.T) {
 }
 
 func TestTransportDefaults(t *testing.T) {
-	p, err := New("https://api.anthropic.com", stubAuth{}, stubTokens{}, slog.Default())
+	p, err := New("https://api.anthropic.com", stubAuth{}, stubTokens{}, slog.Default(), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestTransportDefaults(t *testing.T) {
 
 func TestNewRejectsBadUpstream(t *testing.T) {
 	for _, u := range []string{"", "api.anthropic.com", "ftp://host", "https://", "://x"} {
-		if _, err := New(u, stubAuth{}, stubTokens{}, slog.Default()); err == nil {
+		if _, err := New(u, stubAuth{}, stubTokens{}, slog.Default(), Options{}); err == nil {
 			t.Errorf("New(%q) succeeded", u)
 		}
 	}
@@ -399,7 +399,7 @@ func (b *syncBuffer) assertNoSecrets(t *testing.T) {
 	t.Helper()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, s := range []string{goodKey, "sk-ccp-wrong", upstreamTok, subName} {
+	for _, s := range []string{goodKey, "sk-ccp-wrong", upstreamTok, subName, otherName, otherTok} {
 		if strings.Contains(b.buf.String(), s) {
 			t.Errorf("log contains %q: %s", s, b.buf.String())
 		}

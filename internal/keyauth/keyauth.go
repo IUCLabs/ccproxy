@@ -209,6 +209,7 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 		return entry{}, err
 	}
 	e := entry{valid: true, id: k.ID, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
+	e.principal.Client = k.Subject + "\x00" + k.ClientName
 	for _, alias := range role.Subscriptions {
 		sub, err := a.store.GetSubscription(ctx, alias)
 		if errors.Is(err, store.ErrNotFound) {
@@ -218,8 +219,7 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 			return entry{}, err
 		}
 		if sub.Enabled {
-			e.principal.Subscription = sub.Name
-			break
+			e.principal.Subscriptions = append(e.principal.Subscriptions, proxy.Subscription{Alias: alias, Name: sub.Name})
 		}
 	}
 	return a.put(hash, e), nil
@@ -238,7 +238,7 @@ func (e entry) result(now time.Time) (proxy.Principal, error) {
 	if !e.valid || !now.Before(e.keyExpiry) {
 		return proxy.Principal{}, proxy.ErrInvalidKey
 	}
-	if e.principal.Subscription == "" {
+	if len(e.principal.Subscriptions) == 0 {
 		return proxy.Principal{}, ErrNoSubscription
 	}
 	return e.principal, nil

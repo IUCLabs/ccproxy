@@ -104,7 +104,7 @@ roles list. Its `name` is mutable and is the Vault KV key of its setup-token:
 |---|---|---|
 | `alias` | string | Immutable |
 | `name` | string | Vault KV key; may be an email |
-| `enabled` | bool | A disabled subscription is skipped when picking one for a role; existing keys follow a change within the [propagation delay](#propagation-delay) |
+| `enabled` | bool | A disabled subscription is never picked for a request; existing keys follow a change within the [propagation delay](#propagation-delay) |
 | `token_expires_at` | time or `null` | When the setup-token expires; informational |
 | `created_at`, `updated_at` | time | |
 
@@ -156,7 +156,7 @@ vault kv delete kv/service/ccproxy/subscriptions/old@example.com
 | Field | Type | Notes |
 |---|---|---|
 | `name` | string | |
-| `subscriptions` | string[] | Aliases, in order of preference |
+| `subscriptions` | string[] | Aliases; requests are spread across the enabled ones, see the [README](../README.md#subscription-selection-and-failover) |
 | `ttl_seconds` | integer | Default key lifetime |
 | `max_ttl_seconds` | integer | Longest lifetime a caller may ask for |
 | `max_keys_per_client` | integer | Active keys kept per subject; `0` is no cap |

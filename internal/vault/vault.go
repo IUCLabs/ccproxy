@@ -5,6 +5,7 @@ package vault
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -54,6 +55,8 @@ const (
 	// minReloginAge is the least time between two re-logins triggered by a 403.
 	minReloginAge = 30 * time.Second
 	maxBackoff    = 30 * time.Second
+	// reinvalidateAfter is how long a rejected setup-token, read again from Vault unchanged, is kept before another rejection evicts it.
+	reinvalidateAfter = 5 * time.Second
 	// idleRefresh is the re-login interval for a token without a lease.
 	idleRefresh = time.Hour
 )
@@ -76,6 +79,10 @@ type Client struct {
 	ready     bool
 	cache     map[string]entry
 	reads     map[string]*readFlight
+	// gens counts Invalidate calls per path, so a read begun before one does not repopulate the cache.
+	gens map[string]uint64
+	// evicted is the hash of the setup-token Invalidate last evicted per path, and when.
+	evicted map[string]eviction
 	// loginErr is the last denied or rejected login, remembered until loginErrAt+deniedTTL.
 	loginErr   error
 	loginErrAt time.Time
@@ -83,6 +90,11 @@ type Client struct {
 	deniedReloginAt time.Time
 	// deniedReloginErr is the unavailable error that re-login ended with, else nil.
 	deniedReloginErr error
+}
+
+type eviction struct {
+	sum [sha256.Size]byte
+	at  time.Time
 }
 
 // entry is a cached secret, or a denial when err is set.
@@ -97,6 +109,7 @@ type entry struct {
 // readFlight is the one refresh of a path in progress. done closes when it
 // ends; staleOK closes staleWait after it starts, unless it ended first.
 type readFlight struct {
+	gen     uint64
 	done    chan struct{}
 	staleOK chan struct{}
 	values  []string
@@ -173,7 +186,7 @@ func New(cfg config.Vault, log *slog.Logger) (*Client, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}, reads: map[string]*readFlight{}}, nil
+	return &Client{cfg: cfg, api: api, login: login, log: log, now: time.Now, cache: map[string]entry{}, reads: map[string]*readFlight{}, gens: map[string]uint64{}, evicted: map[string]eviction{}}, nil
 }
 
 // envConfig reads the standard VAULT_* client environment, refusing
@@ -263,6 +276,34 @@ func (c *Client) Token(ctx context.Context, subscription string) (string, error)
 		return "", fmt.Errorf("setup-token: %w", err)
 	}
 	return v[0], nil
+}
+
+// Invalidate drops the subscription's cached setup-token when it is rejected,
+// so the next Token call reads Vault and a read already in flight does not
+// refill the cache. A cache holding another token, or only a read in flight,
+// is left alone, so a burst of rejections causes one read and a late one
+// cannot evict a newer token. A token evicted and read back unchanged is kept
+// for reinvalidateAfter, so a dead token Vault still holds costs at most one
+// read per window.
+func (c *Client) Invalidate(subscription, rejected string) {
+	if store.ValidateSubscriptionName(subscription) != nil {
+		return
+	}
+	path := c.subscriptionPath(subscription)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.cache[path]
+	if !ok || e.err != nil || len(e.values) == 0 || e.values[0] != rejected {
+		return
+	}
+	sum, now := sha256.Sum256([]byte(rejected)), c.now()
+	if ev, ok := c.evicted[path]; ok && ev.sum == sum && now.Sub(ev.at) < reinvalidateAfter {
+		return
+	}
+	c.evicted[path] = eviction{sum: sum, at: now}
+	c.gens[path]++
+	delete(c.cache, path)
+	delete(c.reads, path)
 }
 
 // Credentials are a database username and password. The password sits behind
@@ -360,7 +401,7 @@ func (c *Client) cached(ctx context.Context, path string, force bool, fields ...
 	}
 	fl := c.reads[path]
 	if fl == nil {
-		fl = &readFlight{done: make(chan struct{}), staleOK: make(chan struct{})}
+		fl = &readFlight{gen: c.gens[path], done: make(chan struct{}), staleOK: make(chan struct{})}
 		c.reads[path] = fl
 		go c.refresh(context.WithoutCancel(ctx), path, fields, fl)
 	}
@@ -402,6 +443,8 @@ func (c *Client) refresh(ctx context.Context, path string, fields []string, fl *
 	e, ok := c.cache[path]
 	stale := false
 	switch {
+	case c.gens[path] != fl.gen:
+		// invalidated meanwhile: answer this flight's callers but leave the cache alone
 	case err == nil:
 		c.cache[path] = entry{values: values, fetched: now}
 	case errors.Is(err, ErrUnavailable) && ok && c.servable(e, now):
@@ -417,7 +460,9 @@ func (c *Client) refresh(ctx context.Context, path string, fields []string, fl *
 	if stale {
 		fl.err = nil
 	}
-	delete(c.reads, path)
+	if c.reads[path] == fl {
+		delete(c.reads, path)
+	}
 	c.mu.Unlock()
 	t.Stop()
 	if stale {

@@ -11,7 +11,7 @@ import (
 // Role grants callers matching its bindings keys that use its subscriptions.
 type Role struct {
 	Name string
-	// Subscriptions lists subscription aliases, in order of preference.
+	// Subscriptions lists subscription aliases; requests are spread across the enabled ones.
 	Subscriptions []string
 	// TTL is the default key lifetime and MaxTTL the ceiling a caller may ask
 	// for; both are whole seconds.

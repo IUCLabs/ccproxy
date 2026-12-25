@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -149,8 +150,9 @@ func wantPrincipal(t *testing.T, a *Authenticator, key string) {
 	if err != nil {
 		t.Fatalf("Authenticate() err = %v, want accepted", err)
 	}
-	if p.Subscription != subName {
-		t.Fatalf("Subscription = %q, want the role's first", p.Subscription)
+	want := []proxy.Subscription{{Alias: subAlias, Name: subName}, {Alias: "max-b", Name: otherName}}
+	if !slices.Equal(p.Subscriptions, want) {
+		t.Fatalf("Subscriptions = %+v, want the role's enabled ones in order %+v", p.Subscriptions, want)
 	}
 }
 
@@ -379,15 +381,37 @@ func TestCacheFullOfRejectedKeysStillCachesAcceptedOnes(t *testing.T) {
 	}
 }
 
-func TestUsesFirstEnabledSubscription(t *testing.T) {
+func TestCarriesEnabledSubscriptionsInRoleOrder(t *testing.T) {
 	a, s, _, _ := setup(t)
 	s.set(func(f *fakeStore) {
 		f.subs[subAlias] = store.Subscription{Name: subName, Alias: subAlias}
-		f.roles["agents"] = store.Role{Name: "agents", Subscriptions: []string{"gone", subAlias, "max-b"}}
+		f.subs["max-c"] = store.Subscription{Name: "third@example.com", Alias: "max-c", Enabled: true}
+		f.roles["agents"] = store.Role{Name: "agents", Subscriptions: []string{"max-c", "gone", subAlias, "max-b"}}
 	})
 	p, err := a.Authenticate(t.Context(), goodKey)
-	if err != nil || p.Subscription != otherName {
-		t.Errorf("Authenticate() = %q, %v; want the first enabled subscription's name", p.Subscription, err)
+	want := []proxy.Subscription{{Alias: "max-c", Name: "third@example.com"}, {Alias: "max-b", Name: otherName}}
+	if err != nil || !slices.Equal(p.Subscriptions, want) {
+		t.Errorf("Authenticate() = %+v, %v; want %+v: enabled, existing, in role order", p.Subscriptions, err, want)
+	}
+}
+
+func TestClientIdentityFromKey(t *testing.T) {
+	a, s, c, _ := setup(t)
+	s.set(func(f *fakeStore) {
+		f.keys[string(hashOf(goodKey))] = store.Key{ID: "k1", Role: "agents", Subject: "ent-1", ClientName: "laptop", ExpiresAt: c.now.Add(time.Hour)}
+		f.keys[string(hashOf(Prefix+"other"))] = store.Key{ID: "k2", Role: "agents", Subject: "ent-1", ClientName: "ci", ExpiresAt: c.now.Add(time.Hour)}
+		f.keys[string(hashOf(Prefix+"same"))] = store.Key{ID: "k3", Role: "agents", Subject: "ent-1", ClientName: "laptop", ExpiresAt: c.now.Add(time.Hour)}
+	})
+	client := func(key string) string {
+		p, err := a.Authenticate(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Client
+	}
+	one, other, same := client(goodKey), client(Prefix+"other"), client(Prefix+"same")
+	if one == "" || one == other || one != same {
+		t.Errorf("Client = %q, %q, %q; want set, distinct per client name, equal for the same subject and client", one, other, same)
 	}
 }
 
@@ -401,8 +425,8 @@ func TestRenamedSubscriptionAfterCacheExpiry(t *testing.T) {
 	wantPrincipal(t, a, goodKey)
 	c.advance(DefaultPositiveTTL)
 	p, err := a.Authenticate(t.Context(), goodKey)
-	if err != nil || p.Subscription != renamed {
-		t.Errorf("Authenticate() after rename = %q, %v; want %q", p.Subscription, err, renamed)
+	if err != nil || len(p.Subscriptions) == 0 || p.Subscriptions[0] != (proxy.Subscription{Alias: subAlias, Name: renamed}) {
+		t.Errorf("Authenticate() after rename = %+v, %v; want %q under the same alias", p.Subscriptions, err, renamed)
 	}
 }
 
@@ -424,8 +448,8 @@ func TestNoEnabledSubscriptionIsCached(t *testing.T) {
 	})
 	c.advance(DefaultPositiveTTL)
 	p, err := a.Authenticate(t.Context(), goodKey)
-	if err != nil || p.Subscription != otherName {
-		t.Errorf("Authenticate() after re-enabling = %q, %v; want the enabled subscription", p.Subscription, err)
+	if err != nil || !slices.Equal(p.Subscriptions, []proxy.Subscription{{Alias: "max-b", Name: otherName}}) {
+		t.Errorf("Authenticate() after re-enabling = %+v, %v; want the enabled subscription", p.Subscriptions, err)
 	}
 }
 

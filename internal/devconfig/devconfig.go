@@ -27,6 +27,9 @@ type File struct {
 	KeySHA256 []string `json:"key_sha256"`
 }
 
+// DevAlias is the alias of the dev config's subscription.
+const DevAlias = "dev"
+
 // Static accepts a fixed set of keys for a single subscription. The zero
 // value, used when no config file is set, rejects every key and has no token.
 type Static struct {
@@ -85,7 +88,7 @@ func (s *Static) Authenticate(_ context.Context, key string) (proxy.Principal, e
 	if !s.hashes[sha256.Sum256([]byte(key))] {
 		return proxy.Principal{}, proxy.ErrInvalidKey
 	}
-	return proxy.Principal{Subscription: s.subscription}, nil
+	return proxy.Principal{Subscriptions: []proxy.Subscription{{Alias: DevAlias, Name: s.subscription}}}, nil
 }
 
 // HasToken reports whether the file carries the subscription's oauth_token.

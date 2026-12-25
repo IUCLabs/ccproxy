@@ -28,6 +28,8 @@ import (
 
 var version = "dev"
 
+var _ proxy.TokenInvalidator = (*vault.Client)(nil)
+
 var errNoKeySource = errors.New("no key source configured")
 
 func main() {
@@ -111,7 +113,7 @@ func newServeCmd() *cobra.Command {
 			}
 			hasKeySource := cfg.DevConfigFile != "" || db != nil
 			ready := readiness(hasKeySource, vaultReady, dbReady)
-			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log)
+			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log, proxyOptions(cfg.Failover))
 			if err != nil {
 				return err
 			}
@@ -135,6 +137,14 @@ func newServeCmd() *cobra.Command {
 			})
 		},
 	}
+}
+
+func proxyOptions(f config.Failover) proxy.Options {
+	o := proxy.Options{Cooldown: f.Cooldown, MaxCooldown: f.MaxCooldown, MaxReplayBody: f.MaxBodyBytes, ReplayBudget: f.BodyBudgetBytes}
+	if o.MaxReplayBody == 0 {
+		o.MaxReplayBody = -1
+	}
+	return o
 }
 
 // newKeysHandler returns the key exchange handler, or nil when OIDC is off.
