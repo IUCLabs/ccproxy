@@ -261,7 +261,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Body = o.capture
 		}
 	}
-	sub, token, ok := p.token(r.Context(), order, p.cool.pick(order), true)
+	sub, token, ok := p.token(r.Context(), order, p.cool.pick(order), true, true)
 	if !ok {
 		if r.Context().Err() != nil {
 			p.log.Info("client cancelled", "path", r.URL.Path)
@@ -364,8 +364,11 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 }
 
 // token returns the token of sub or, when that read fails, of the next
-// subscription in order not cooling down, cooling each one that fails.
-func (p *Proxy) token(ctx context.Context, order []Subscription, sub Subscription, ok bool) (Subscription, string, bool) {
+// subscription in order not cooling down, cooling each one that fails. With
+// fallback, when none is left it tries the untried one whose cooldown ends
+// first.
+func (p *Proxy) token(ctx context.Context, order []Subscription, sub Subscription, ok, fallback bool) (Subscription, string, bool) {
+	tried := map[string]bool{}
 	for range order {
 		if !ok {
 			break
@@ -379,7 +382,11 @@ func (p *Proxy) token(ctx context.Context, order []Subscription, sub Subscriptio
 		}
 		p.log.Warn("subscription token unavailable", "subscription", sub, "cooldown", p.opts.Cooldown, "err", err)
 		p.cool.set(sub.Alias, p.opts.Cooldown)
+		tried[sub.Alias] = true
 		sub, ok = p.cool.next(order, sub.Alias)
+		if !ok && fallback {
+			sub, ok = p.cool.soonest(order, tried)
+		}
 	}
 	return Subscription{}, "", false
 }
@@ -418,7 +425,7 @@ func (p *Proxy) retry(resp *http.Response, a *attempt) bool {
 		return false
 	}
 	next, ok := p.cool.next(a.order, a.sub.Alias)
-	next, tok, ok := p.token(resp.Request.Context(), a.order, next, ok)
+	next, tok, ok := p.token(resp.Request.Context(), a.order, next, ok, false)
 	if !ok {
 		return false
 	}

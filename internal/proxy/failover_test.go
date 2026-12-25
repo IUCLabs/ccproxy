@@ -23,11 +23,14 @@ import (
 const (
 	otherName = "other@example.com"
 	otherTok  = "sk-ant-oat01-other-token"
+	thirdName = "third@example.com"
+	thirdTok  = "sk-ant-oat01-third-token"
 )
 
 var (
 	subA = Subscription{Alias: "sub-a", Name: subName}
 	subB = Subscription{Alias: "sub-b", Name: otherName}
+	subC = Subscription{Alias: "sub-c", Name: thirdName}
 )
 
 type poolAuth struct{ subs []Subscription }
@@ -61,6 +64,8 @@ func (p *poolTokens) Token(_ context.Context, sub string) (string, error) {
 		return upstreamTok, nil
 	case otherName:
 		return otherTok, nil
+	case thirdName:
+		return thirdTok, nil
 	}
 	return "", fmt.Errorf("unknown subscription")
 }
@@ -126,8 +131,11 @@ func (pl *pool) seen() []upstreamHit {
 
 // tokenOf maps a subscription to the bearer token upstream sees for it.
 func tokenOf(s Subscription) string {
-	if s == subA {
+	switch s {
+	case subA:
 		return upstreamTok
+	case subC:
+		return thirdTok
 	}
 	return otherTok
 }
@@ -286,6 +294,37 @@ func TestAllCooledUsesSoonestEnding(t *testing.T) {
 	}
 }
 
+func TestAllCooledTokenFailureFallsBackToCooling(t *testing.T) {
+	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) { _, _ = io.WriteString(w, `{"ok":true}`) })
+	first, second := order()[0], order()[1]
+	pl.p.cool.set(first.Alias, time.Hour)
+	pl.p.cool.set(second.Alias, time.Minute)
+	pl.tokens.failing(second.Name)
+	code, _, body := pl.post(t, "{}")
+	if code != http.StatusOK || body != `{"ok":true}` {
+		t.Fatalf("client got %d %q, want the other cooling subscription's answer", code, body)
+	}
+	if hits := pl.seen(); len(hits) != 1 || hits[0].token != tokenOf(first) {
+		t.Errorf("hits = %+v, want one on the subscription whose token could be read", hits)
+	}
+}
+
+func TestTokenFailureFallsBackToNextSoonestEnding(t *testing.T) {
+	subs := []Subscription{subA, subB, subC}
+	o := rendezvous(subs, selectionKey(http.Header{SessionHeader: {session}}, Principal{}))
+	pl := newPoolOf(t, subs, Options{}, func(w http.ResponseWriter, _ string) { _, _ = io.WriteString(w, `{"ok":true}`) })
+	pl.p.cool.set(o[0].Alias, time.Hour)
+	pl.p.cool.set(o[1].Alias, time.Minute)
+	pl.p.cool.set(o[2].Alias, 10*time.Minute)
+	pl.tokens.failing(o[1].Name)
+	if code, _, body := pl.post(t, "{}"); code != http.StatusOK || body != `{"ok":true}` {
+		t.Fatalf("client got %d %q, want a cooling subscription's answer", code, body)
+	}
+	if hits := pl.seen(); len(hits) != 1 || hits[0].token != tokenOf(o[2]) {
+		t.Errorf("hits = %+v, want one on the untried subscription whose cooldown ends next, not the first untried in order", hits)
+	}
+}
+
 func TestUnauthorizedCoolsInvalidatesAndRetries(t *testing.T) {
 	first := order()[0]
 	pl := newPool(t, Options{Cooldown: 2 * time.Minute}, func(w http.ResponseWriter, tok string) {
@@ -371,7 +410,7 @@ func TestPlainRateLimitPassesThrough(t *testing.T) {
 }
 
 func TestRetriesOnlyOnce(t *testing.T) {
-	pl := newPool(t, Options{}, func(w http.ResponseWriter, _ string) {
+	pl := newPoolOf(t, []Subscription{subA, subB, subC}, Options{}, func(w http.ResponseWriter, _ string) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"bad"}}`)
 	})
@@ -383,7 +422,7 @@ func TestRetriesOnlyOnce(t *testing.T) {
 		t.Errorf("upstream hits = %d, want 2", n)
 	}
 	if inv := pl.tokens.calls(); len(inv) != 2 {
-		t.Errorf("invalidated %d tokens, want both", len(inv))
+		t.Errorf("invalidated %d tokens, want the two tried", len(inv))
 	}
 }
 
@@ -512,6 +551,73 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestUnifiedAllowedRateLimitPassesThrough(t *testing.T) {
+	for _, status := range []string{"allowed", "allowed_warning"} {
+		t.Run(status, func(t *testing.T) {
+			var pl *pool
+			pl = newPool(t, Options{}, func(w http.ResponseWriter, _ string) {
+				w.Header().Set("Anthropic-Ratelimit-Unified-Status", status)
+				w.Header().Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(pl.clock.Now().Add(3*time.Hour).Unix(), 10))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+			})
+			if code, _, body := pl.post(t, "{}"); code != http.StatusTooManyRequests || !strings.Contains(body, "slow down") {
+				t.Errorf("client got %d %q; want the upstream 429 unchanged", code, body)
+			}
+			if n := len(pl.seen()); n != 1 {
+				t.Errorf("upstream hits = %d, want 1: no retry", n)
+			}
+			for _, s := range []Subscription{subA, subB} {
+				if d := pl.cooling(s.Alias); d > 0 {
+					t.Errorf("%s cooling for %v; a 429 the unified limiter allowed must not cool", s.Alias, d)
+				}
+			}
+		})
+	}
+}
+
+func TestUnifiedRejectedStatusIsNormalised(t *testing.T) {
+	first := order()[0]
+	var pl *pool
+	pl = newPool(t, Options{}, func(w http.ResponseWriter, tok string) {
+		if tok == tokenOf(first) {
+			w.Header().Set("Anthropic-Ratelimit-Unified-Status", " Rejected ")
+			w.Header().Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(pl.clock.Now().Add(7*time.Minute).Unix(), 10))
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	if code, _, _ := pl.post(t, "{}"); code != http.StatusOK {
+		t.Fatalf("status = %d, want the retry's 200", code)
+	}
+	if hits := pl.seen(); len(hits) != 2 || hits[1].token != tokenOf(order()[1]) {
+		t.Errorf("hits = %+v; want the first subscription, then the next", hits)
+	}
+	if d := pl.cooling(first.Alias); d != 7*time.Minute {
+		t.Errorf("cooldown = %v, want 7m from the reset header", d)
+	}
+}
+
+func TestUnifiedHeadersWithoutStatusCool(t *testing.T) {
+	first := order()[0]
+	var pl *pool
+	pl = newPool(t, Options{}, func(w http.ResponseWriter, tok string) {
+		if tok == tokenOf(first) {
+			w.Header().Set("Anthropic-Ratelimit-Unified-Reset", strconv.FormatInt(pl.clock.Now().Add(5*time.Minute).Unix(), 10))
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	if code, _, _ := pl.post(t, "{}"); code != http.StatusOK {
+		t.Fatalf("status = %d, want the retry's 200", code)
+	}
+	if d := pl.cooling(first.Alias); d != 5*time.Minute {
+		t.Errorf("cooldown = %v, want 5m from the reset header", d)
+	}
 }
 
 func TestTokenFailureMovesToNextSubscription(t *testing.T) {

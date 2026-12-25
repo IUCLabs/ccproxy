@@ -22,6 +22,10 @@ const SessionHeader = "X-Claude-Code-Session-Id"
 // subscription (OAuth) traffic; a 429 without one is not a subscription limit.
 const unifiedPrefix = "anthropic-ratelimit-unified-"
 
+// unifiedStatus is allowed, allowed_warning or rejected; only rejected means
+// the subscription's limit refused the request.
+const unifiedStatus = "Anthropic-Ratelimit-Unified-Status"
+
 // unifiedReset is the Unix time in seconds at which the unified limit resets.
 const unifiedReset = "Anthropic-Ratelimit-Unified-Reset"
 
@@ -132,20 +136,40 @@ func (c *cooldowns) next(order []Subscription, tried string) (Subscription, bool
 	return Subscription{}, false
 }
 
+// soonest returns the subscription of order not in skip whose cooldown ends
+// first.
+func (c *cooldowns) soonest(order []Subscription, skip map[string]bool) (Subscription, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var best Subscription
+	found := false
+	for _, s := range order {
+		if !skip[s.Alias] && (!found || c.until[s.Alias].Before(c.until[best.Alias])) {
+			best, found = s, true
+		}
+	}
+	return best, found
+}
+
 // cooldownFor reports whether resp should cool its subscription, and for how
-// long. Only a 401 or a 429 carrying unified rate-limit headers counts, so a
-// client cannot cool the pool by provoking plain 429s.
+// long. Only a 401 or a 429 the unified limiter rejected counts, so a client
+// cannot cool the pool by provoking plain 429s.
 func (p *Proxy) cooldownFor(resp *http.Response) (time.Duration, bool) {
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return p.opts.Cooldown, true
-	case resp.StatusCode == http.StatusTooManyRequests && hasUnified(resp.Header):
+	case resp.StatusCode == http.StatusTooManyRequests && unifiedRejected(resp.Header):
 		return p.resetIn(resp.Header), true
 	}
 	return 0, false
 }
 
-func hasUnified(h http.Header) bool {
+// unifiedRejected treats unified headers without a status as a limit, as
+// before the status was read, rather than pass a real limit through.
+func unifiedRejected(h http.Header) bool {
+	if st := h.Get(unifiedStatus); st != "" {
+		return strings.EqualFold(strings.TrimSpace(st), "rejected")
+	}
 	for k := range h {
 		if strings.HasPrefix(strings.ToLower(k), unifiedPrefix) {
 			return true

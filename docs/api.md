@@ -231,8 +231,11 @@ life of its cached key:
 - `DELETE /ccproxy/v1/keys/{id}` and `POST /ccproxy/v1/keys/revoke`
 - `DELETE /ccproxy/v1/roles/{name}`
 - `PUT /ccproxy/v1/roles/{name}` with a changed `subscriptions` list
-- `PUT /ccproxy/v1/subscriptions/{alias}` with `enabled: false`, or with a
-  new `name`
+- `PUT /ccproxy/v1/subscriptions/{alias}` with a changed `enabled`, or with
+  a new `name`
+
+A key whose role has no enabled subscription gets a 503 `api_error` on every
+request.
 
 While the database cannot answer, a replica keeps serving a cached key as it
 was for 30 seconds plus a 5-minute stale grace, so up to 5 minutes 30
@@ -288,11 +291,14 @@ included. At least one field is required. See
 - `Endpoint` is the base URL, such as `https://ccproxy.example.com`: https,
   or http only to `localhost` or a loopback IP; no query, fragment or
   userinfo. `/ccproxy/v1` is appended.
+  `adminapi.ValidateEndpoint` applies the same rules.
 - Path segments are escaped; empty, `.` and `..` are refused before sending.
 - Redirects are not followed. A non-2xx response is an `*adminapi.APIError`
   with `Status`, `Type` and `Message`; `adminapi.IsNotFound` matches
   `not_found_error`.
 - Responses over 8 MiB are rejected.
+- `adminapitest.NewServer(t)` serves the real admin handler over an
+  in-memory store on 127.0.0.1 and returns a matching client, for tests.
 
 ## CLI
 

@@ -189,17 +189,32 @@ func (c *Client) RevokeKeys(ctx context.Context, req RevokeKeysRequest) (RevokeK
 	return out, err
 }
 
-func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, out any) error {
-	base, err := url.Parse(strings.TrimRight(c.Endpoint, "/"))
+// ValidateEndpoint reports whether endpoint is a base URL the Client accepts:
+// https, or http only to a loopback host, with no query, fragment or userinfo.
+func ValidateEndpoint(endpoint string) error {
+	_, err := parseEndpoint(endpoint)
+	return err
+}
+
+func parseEndpoint(endpoint string) (*url.URL, error) {
+	base, err := url.Parse(strings.TrimRight(endpoint, "/"))
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" ||
 		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
-		return errors.New("ccproxy admin API: endpoint must be an http or https URL without query or fragment")
+		return nil, errors.New("ccproxy admin API: endpoint must be an http or https URL without query or fragment")
 	}
 	if base.User != nil {
-		return errors.New("ccproxy admin API: endpoint must not contain userinfo")
+		return nil, errors.New("ccproxy admin API: endpoint must not contain userinfo")
 	}
 	if base.Scheme == "http" && !loopback(base.Hostname()) {
-		return errors.New("ccproxy admin API: endpoint must use https unless it is a loopback host")
+		return nil, errors.New("ccproxy admin API: endpoint must use https unless it is a loopback host")
+	}
+	return base, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, out any) error {
+	base, err := parseEndpoint(c.Endpoint)
+	if err != nil {
+		return err
 	}
 	u := base.String() + "/ccproxy/v1" + path
 	if len(q) > 0 {
@@ -222,7 +237,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	var hc http.Client
+	hc := *http.DefaultClient
 	if c.HTTPClient != nil {
 		hc = *c.HTTPClient
 	}
