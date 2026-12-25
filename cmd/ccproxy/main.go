@@ -21,6 +21,7 @@ import (
 	"github.com/IUCLabs/ccproxy/internal/identity"
 	"github.com/IUCLabs/ccproxy/internal/keyauth"
 	"github.com/IUCLabs/ccproxy/internal/lastused"
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/server"
 	"github.com/IUCLabs/ccproxy/internal/vault"
@@ -67,6 +68,7 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			m := metrics.New()
 
 			if cfg.DB.Enabled() && cfg.DevConfigFile != "" {
 				return errors.New("DEV_CONFIG_FILE is for development without a database; unset it when DB_HOST is set")
@@ -86,6 +88,7 @@ func newServeCmd() *cobra.Command {
 				if vc, err = vault.New(cfg.Vault, log); err != nil {
 					return err
 				}
+				vc.SetMetrics(m)
 				tokens = vc
 			} else if cfg.DevConfigFile != "" && !keys.HasToken() {
 				return errors.New("dev config: subscription.oauth_token is required unless VAULT_ADDR is set")
@@ -99,11 +102,12 @@ func newServeCmd() *cobra.Command {
 			var used *lastused.Recorder
 			if cfg.DB.Enabled() {
 				db = newDBOpener(openDBAttempt(cfg.DB, vc, openStore, log), log)
+				db.m = m
 				dbReady = db.Ready
 				used = lastused.New(db.toucher, log, lastused.Options{})
-				auth = keyauth.New(db, log, keyauth.Options{Used: used.Used})
+				auth = keyauth.New(db, log, keyauth.Options{Used: used.Used, Metrics: m})
 			}
-			keysHandler, err := newKeysHandler(cfg, db, log)
+			keysHandler, err := newKeysHandler(cfg, db, m, log)
 			if err != nil {
 				return err
 			}
@@ -113,7 +117,9 @@ func newServeCmd() *cobra.Command {
 			}
 			hasKeySource := cfg.DevConfigFile != "" || db != nil
 			ready := readiness(hasKeySource, vaultReady, dbReady)
-			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log, proxyOptions(cfg.Failover))
+			popts := proxyOptions(cfg.Failover)
+			popts.Metrics = m
+			api, err := proxy.New(cfg.UpstreamURL, auth, tokens, log, popts)
 			if err != nil {
 				return err
 			}
@@ -122,13 +128,27 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("listen: %w", err)
 			}
-			log.Info("ccproxy listening", "version", version, "addr", ln.Addr().String())
+			var metricsLn net.Listener
+			metricsAddr := ""
+			if cfg.MetricsAddr != "" {
+				if metricsLn, err = net.Listen("tcp", cfg.MetricsAddr); err != nil {
+					_ = ln.Close()
+					return fmt.Errorf("metrics listen: %w", err)
+				}
+				metricsAddr = metricsLn.Addr().String()
+			}
+			log.Info("ccproxy listening", "version", version, "addr", ln.Addr().String(), "metrics_addr", metricsAddr)
 			if !hasKeySource {
 				log.Warn("neither DB_HOST nor DEV_CONFIG_FILE set; every API request will be rejected")
 			}
 			opts := server.Options{DrainTimeout: cfg.DrainTimeout, Ready: ready, Keys: keysHandler, Admin: adminHandler}
 			return runServe(cmd.Context(), vc, db, func(ctx context.Context) error {
+				if metricsLn != nil {
+					// deferred, so /metrics stays up through the drain
+					defer serveMetrics(ctx, metricsLn, m, log)()
+				}
 				if db != nil {
+					defer newDBGauges(db, m, log).start(ctx)()
 					// deferred, so both stop after the server drains and before the store closes
 					defer used.Start(ctx)()
 					defer newKeyReaper(db.purger, cfg.Reaper, log).start(ctx)()
@@ -147,8 +167,25 @@ func proxyOptions(f config.Failover) proxy.Options {
 	return o
 }
 
+// serveMetrics serves /metrics on ln until the returned func is called, which
+// stops it and waits.
+func serveMetrics(ctx context.Context, ln net.Listener, m *metrics.Metrics, log *slog.Logger) (stop func()) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := metrics.Serve(ctx, ln, m); err != nil {
+			log.Error("metrics server failed", "err", err)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 // newKeysHandler returns the key exchange handler, or nil when OIDC is off.
-func newKeysHandler(cfg config.Config, db *dbOpener, log *slog.Logger) (http.Handler, error) {
+func newKeysHandler(cfg config.Config, db *dbOpener, m *metrics.Metrics, log *slog.Logger) (http.Handler, error) {
 	if !cfg.OIDC.Enabled() {
 		return nil, nil
 	}
@@ -163,7 +200,7 @@ func newKeysHandler(cfg config.Config, db *dbOpener, log *slog.Logger) (http.Han
 	if err != nil {
 		return nil, err
 	}
-	return exchange.New(v, db, log, exchange.Options{}), nil
+	return exchange.New(v, db, log, exchange.Options{Metrics: m}), nil
 }
 
 // runServe runs Vault's and the database's background loops beside serve and

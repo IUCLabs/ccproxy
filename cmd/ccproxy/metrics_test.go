@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/IUCLabs/ccproxy/internal/metrics"
+	"github.com/IUCLabs/ccproxy/internal/store"
+)
+
+func TestDBErrorsCounted(t *testing.T) {
+	s := &fakeStore{}
+	o := newDBOpener(func(context.Context, bool) (dbStore, error) { return s, nil }, discardLog())
+	m := metrics.New()
+	o.m = m
+	runToOpen(t, o)
+	defer o.Close()
+
+	s.lookupErr = store.ErrNotFound
+	_, _ = o.LookupKey(t.Context(), nil)
+	if _, err := o.CountActiveKeys(t.Context()); !errors.Is(err, errNoCount) {
+		t.Fatalf("CountActiveKeys on a store without it = %v, want errNoCount", err)
+	}
+	s.lookupErr = errors.New("connection reset")
+	_, _ = o.LookupKey(t.Context(), nil)
+	_, _ = o.GetRole(t.Context(), "agents")
+
+	want := `
+# HELP ccproxy_db_errors_total Failed database calls and opens.
+# TYPE ccproxy_db_errors_total counter
+ccproxy_db_errors_total 2
+`
+	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want), "ccproxy_db_errors_total"); err != nil {
+		t.Error(err)
+	}
+}
+
+type fakeGaugeSource struct {
+	counts   map[string]int64
+	countErr error
+	subs     []store.Subscription
+	calls    int
+}
+
+func (f *fakeGaugeSource) CountActiveKeys(context.Context) (map[string]int64, error) {
+	f.calls++
+	return f.counts, f.countErr
+}
+
+func (f *fakeGaugeSource) ListSubscriptions(context.Context) ([]store.Subscription, error) {
+	return f.subs, nil
+}
+
+func TestDBGaugesSetFromStore(t *testing.T) {
+	exp := time.Unix(1767225600, 0)
+	src := &fakeGaugeSource{
+		counts: map[string]int64{"agents": 4, "ci": 1},
+		subs: []store.Subscription{
+			{Name: "user@example.com", Alias: "team-a", TokenExpiresAt: &exp},
+			{Name: "other@example.com", Alias: "team-b"},
+		},
+	}
+	m := metrics.New()
+	g := &dbGauges{src: src, ready: func() error { return nil }, m: m, log: discardLog(), timeout: time.Second}
+	g.runOnce(t.Context())
+	src.countErr = errors.New("db down")
+	g.runOnce(t.Context())
+
+	want := `
+# HELP ccproxy_keys_active Unrevoked, unexpired keys in the store by role; every replica reports the same count.
+# TYPE ccproxy_keys_active gauge
+ccproxy_keys_active{role="agents"} 4
+ccproxy_keys_active{role="ci"} 1
+# HELP ccproxy_subscription_token_expiry_timestamp_seconds Setup-token expiry recorded for each subscription alias, as Unix seconds.
+# TYPE ccproxy_subscription_token_expiry_timestamp_seconds gauge
+ccproxy_subscription_token_expiry_timestamp_seconds{subscription="team-a"} 1.7672256e+09
+`
+	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want), "ccproxy_keys_active", "ccproxy_subscription_token_expiry_timestamp_seconds"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestDBGaugesWaitForStore(t *testing.T) {
+	src := &fakeGaugeSource{counts: map[string]int64{"agents": 1}}
+	m := metrics.New()
+	ready := errDBNotOpen
+	var delays []time.Duration
+	g := &dbGauges{src: src, ready: func() error { return ready }, m: m, log: discardLog(), interval: time.Hour, timeout: time.Second,
+		sleep: func(_ context.Context, d time.Duration) error {
+			delays = append(delays, d)
+			switch len(delays) {
+			case 2:
+				ready = nil
+			case 4:
+				return context.Canceled
+			}
+			return nil
+		}}
+	g.Run(t.Context())
+	if src.calls != 2 {
+		t.Errorf("refreshes = %d, want 2 (none before the store opened)", src.calls)
+	}
+	want := []time.Duration{time.Second, time.Second, time.Hour, time.Hour}
+	if len(delays) != len(want) {
+		t.Fatalf("delays = %v, want %v", delays, want)
+	}
+	for i := range want {
+		if delays[i] != want[i] {
+			t.Errorf("delays = %v, want %v", delays, want)
+			break
+		}
+	}
+}
+
+func TestServeExposesMetrics(t *testing.T) {
+	const key = "sk-ccp-example"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Anthropic-Ratelimit-Unified-7d-Utilization", "0.5")
+		_, _ = io.WriteString(w, `{"model":"claude-opus-4-5-20251101","usage":{"input_tokens":10,"output_tokens":20}}`)
+	}))
+	defer upstream.Close()
+
+	sum := sha256.Sum256([]byte(key))
+	dev := filepath.Join(t.TempDir(), "dev.json")
+	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com","oauth_token":"sk-ant-oat01-example"},"key_sha256":["`+hex.EncodeToString(sum[:])+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr, metricsAddr := freeAddr(t), freeAddr(t)
+	for k, v := range map[string]string{
+		"LISTEN_ADDR": addr, "METRICS_ADDR": metricsAddr, "UPSTREAM_URL": upstream.URL, "DEV_CONFIG_FILE": dev,
+		"VAULT_ADDR": "", "DB_HOST": "", "OIDC_ISSUER_URL": "",
+	} {
+		t.Setenv(k, v)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { _, err := run(ctx, "serve"); done <- err }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	}()
+
+	var resp *http.Response
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-5"}`))
+		req.Header.Set("X-Api-Key", key)
+		var err error
+		if resp, err = http.DefaultClient.Do(req); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("proxy not up within 10s")
+		}
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	var body string
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		r, err := http.Get("http://" + metricsAddr + "/metrics")
+		if err == nil {
+			b, _ := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			body = string(b)
+			if strings.Contains(body, "ccproxy_requests_total{") {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no requests_total on /metrics:\n%s", body)
+		}
+	}
+	for _, want := range []string{
+		`ccproxy_requests_total{class="ok",model="claude-opus-4-5",role="dev",status="200",subscription="dev"} 1`,
+		`ccproxy_tokens_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev",type="output"} 20`,
+		`ccproxy_subscription_ratelimit_utilization{subscription="dev",window="7d"} 0.5`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("/metrics lacks %s", want)
+		}
+	}
+	for _, secret := range []string{"user@example.com", "sk-ant-oat01-example", key} {
+		if strings.Contains(body, secret) {
+			t.Errorf("/metrics exposes %q", secret)
+		}
+	}
+	if r, err := http.Get("http://" + addr + "/metrics"); err == nil {
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Errorf("API listener /metrics = %d, want 404", r.StatusCode)
+		}
+	}
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}

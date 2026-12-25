@@ -269,7 +269,7 @@ func TestAudiencesSeparateExchangeAndAdmin(t *testing.T) {
 	cfg.Vault.AllowInsecureHTTP = true
 	db := newDBOpener(nil, discardLog())
 	db.store = &fakeAdminStore{}
-	keys, err := newKeysHandler(cfg, db, discardLog())
+	keys, err := newKeysHandler(cfg, db, nil, discardLog())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -67,6 +67,7 @@ body; only the shutdown drain can end a stream early.
 | Variable | Default | Purpose |
 |---|---|---|
 | `LISTEN_ADDR` | `:8000` | Listen address |
+| `METRICS_ADDR` | `:9090` | Listen address of the Prometheus `/metrics` endpoint; empty disables it |
 | `UPSTREAM_URL` | `https://api.anthropic.com` | Anthropic API base URL |
 | `DEV_CONFIG_FILE` | unset | Development config file, only without `DB_HOST`; with neither set every API request is rejected |
 | `DRAIN_TIMEOUT` | `10m` | Longest wait for requests in flight at shutdown, as a Go duration |
@@ -173,6 +174,42 @@ is never retried. If a subscription's setup-token cannot be read from Vault,
 that subscription cools for `SUBSCRIPTION_COOLDOWN` and the next one is used;
 a retry happens only if its target's token can be read. Cooldowns and retries
 are logged by alias, never by subscription name.
+
+### Metrics
+
+`GET /metrics` on `METRICS_ADDR`, not on the API listener, serves Prometheus
+metrics. Labels are bounded: `subscription` is always the alias, never the
+name; `model` is the model family and version, such as `claude-sonnet-4-5`, or
+`other`; `client` is the key's `<namespace>/<serviceaccount>`, else its
+entity, and becomes `other` past 200 distinct values per replica. Keys,
+tokens and session ids are never labels.
+
+| Metric | Labels |
+|---|---|
+| `ccproxy_requests_total` | `role`, `subscription`, `model`, `status`, `class` (`ok`, `client_error`, `auth`, `rate_limited`, `upstream_error`, `unavailable`, `cancelled`) |
+| `ccproxy_tokens_total` | `role`, `subscription`, `model`, `client`, `type` (`input`, `output`, `cache_creation`, `cache_read`) |
+| `ccproxy_request_duration_seconds` | `role`, `subscription`, `model` |
+| `ccproxy_time_to_first_byte_seconds` | `role`, `subscription`, `model` |
+| `ccproxy_streams_in_flight` | |
+| `ccproxy_keys_issued_total` | `role` |
+| `ccproxy_keys_active` | `role`; read from the store every 2 minutes, the same on every replica |
+| `ccproxy_key_cache_total` | `result` (`hit`, `miss`, `stale`, `negative`) |
+| `ccproxy_auth_rejected_total` | `reason` (`missing`, `invalid`, `unavailable`, `no_subscription`) |
+| `ccproxy_subscription_ratelimit_utilization` | `subscription`, `window` |
+| `ccproxy_subscription_ratelimit_remaining` | `subscription`, `window` |
+| `ccproxy_subscription_ratelimit_reset_timestamp_seconds` | `subscription`, `window` |
+| `ccproxy_subscription_cooldown_seconds` | `subscription` |
+| `ccproxy_subscription_token_expiry_timestamp_seconds` | `subscription` |
+| `ccproxy_db_errors_total` | |
+| `ccproxy_vault_refresh_errors_total` | `reason` (`not_found`, `missing_field`, `denied`, `login_rejected`, `unavailable`, `other`) |
+
+Token counts come from the `usage` of `/v1/messages` responses: a JSON body,
+or the `message_start` and `message_delta` events of a stream, read as the
+bytes pass without holding the stream back. Compressed responses are not
+read. The rate-limit gauges hold the last `anthropic-ratelimit-unified-*`
+headers seen per subscription: `<window>-utilization`, `-remaining` and
+`-reset` for each window the upstream sends, such as `5h` or `7d`, and the
+unprefixed ones as window `overall`.
 
 ### Key exchange
 

@@ -35,12 +35,17 @@ var sslModes = map[string]bool{
 	"disable": true, "allow": true, "prefer": true, "require": true, "verify-ca": true, "verify-full": true,
 }
 
+// DefaultMetricsAddr is where /metrics is served unless METRICS_ADDR is set.
+const DefaultMetricsAddr = ":9090"
+
 // DefaultDrainTimeout reuses Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
 const DefaultDrainTimeout = 10 * time.Minute
 
 // Config is the resolved server configuration.
 type Config struct {
-	ListenAddr    string
+	ListenAddr string
+	// MetricsAddr serves /metrics on its own listener; empty disables it.
+	MetricsAddr   string
 	UpstreamURL   string
 	DevConfigFile string
 	// DrainTimeout bounds how long shutdown waits for requests in flight.
@@ -86,6 +91,7 @@ type Vault struct {
 func Load() (Config, error) {
 	c := Config{
 		ListenAddr:    getenv("LISTEN_ADDR", ":8000"),
+		MetricsAddr:   DefaultMetricsAddr,
 		UpstreamURL:   getenv("UPSTREAM_URL", "https://api.anthropic.com"),
 		DevConfigFile: os.Getenv("DEV_CONFIG_FILE"),
 		DrainTimeout:  DefaultDrainTimeout,
@@ -106,6 +112,9 @@ func Load() (Config, error) {
 			Name:    os.Getenv("DB_NAME"),
 			SSLMode: getenv("DB_SSLMODE", DefaultDBSSLMode),
 		},
+	}
+	if v, ok := os.LookupEnv("METRICS_ADDR"); ok {
+		c.MetricsAddr = v
 	}
 	if v := os.Getenv("DRAIN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)

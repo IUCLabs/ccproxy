@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,23 @@ func TestLoadListenAddr(t *testing.T) {
 				t.Errorf("ListenAddr = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadMetricsAddr(t *testing.T) {
+	t.Setenv("METRICS_ADDR", "")
+	if got := load(t).MetricsAddr; got != "" {
+		t.Errorf("MetricsAddr with METRICS_ADDR empty = %q, want disabled", got)
+	}
+	t.Setenv("METRICS_ADDR", "127.0.0.1:9100")
+	if got := load(t).MetricsAddr; got != "127.0.0.1:9100" {
+		t.Errorf("MetricsAddr = %q, want the override", got)
+	}
+	if err := os.Unsetenv("METRICS_ADDR"); err != nil {
+		t.Fatal(err)
+	}
+	if got := load(t).MetricsAddr; got != DefaultMetricsAddr {
+		t.Errorf("MetricsAddr unset = %q, want %q", got, DefaultMetricsAddr)
 	}
 }
 

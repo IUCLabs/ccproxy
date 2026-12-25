@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/store"
 )
@@ -62,7 +63,7 @@ const (
 
 // ErrNoSubscription reports a valid key whose role names no enabled
 // subscription.
-var ErrNoSubscription = errors.New("key's role has no enabled subscription")
+var ErrNoSubscription = proxy.ErrNoSubscription
 
 // maxEvictProbes bounds the search for a rejected key to evict for an
 // accepted one, so a cache full of accepted keys costs O(1) per miss.
@@ -95,6 +96,8 @@ type Options struct {
 	// Used, if set, is called with the key id and time of every accepted
 	// request, cached or not. It runs on the request path, so it must not block.
 	Used func(id string, at time.Time)
+	// Metrics, if set, counts cache results.
+	Metrics *metrics.Metrics
 	// Now replaces time.Now in tests.
 	Now func() time.Time
 }
@@ -161,10 +164,16 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 	now := a.opts.Now()
 	cached, ok, failedAt := a.get(hash)
 	if ok && (a.fresh(cached, now) || (cached.valid && !now.Before(cached.keyExpiry))) {
+		if cached.valid && now.Before(cached.keyExpiry) {
+			a.opts.Metrics.KeyCache(metrics.CacheHit)
+		} else {
+			a.opts.Metrics.KeyCache(metrics.CacheNegative)
+		}
 		return a.accept(cached, now)
 	}
 	stale := ok && cached.valid && now.Before(cached.fetched.Add(a.opts.PositiveTTL+a.opts.StaleGrace))
 	if stale && !failedAt.IsZero() && now.Before(failedAt.Add(a.opts.NegativeTTL)) {
+		a.opts.Metrics.KeyCache(metrics.CacheStale)
 		return a.accept(cached, now)
 	}
 	v, err, _ := a.flight.Do(string(hash[:]), func() (any, error) {
@@ -176,17 +185,20 @@ func (a *Authenticator) Authenticate(ctx context.Context, key string) (proxy.Pri
 		return e, err
 	})
 	if err == nil {
+		a.opts.Metrics.KeyCache(metrics.CacheMiss)
 		if a.stale.Swap(false) {
 			a.log.Info("key lookups recovered")
 		}
 		return a.accept(v.(entry), a.opts.Now())
 	}
 	if stale {
+		a.opts.Metrics.KeyCache(metrics.CacheStale)
 		if !a.stale.Swap(true) {
 			a.log.Warn("key lookup failed; serving cached keys", "err", err, "stale_grace", a.opts.StaleGrace)
 		}
 		return a.accept(cached, now)
 	}
+	a.opts.Metrics.KeyCache(metrics.CacheMiss)
 	return proxy.Principal{}, err
 }
 
@@ -210,6 +222,11 @@ func (a *Authenticator) fetch(ctx context.Context, hash [sha256.Size]byte) (entr
 	}
 	e := entry{valid: true, id: k.ID, keyExpiry: k.ExpiresAt, fetched: a.opts.Now()}
 	e.principal.Client = k.Subject + "\x00" + k.ClientName
+	e.principal.Role = k.Role
+	e.principal.ClientName = k.ClientName
+	if e.principal.ClientName == "" {
+		e.principal.ClientName = k.Subject
+	}
 	for _, alias := range role.Subscriptions {
 		sub, err := a.store.GetSubscription(ctx, alias)
 		if errors.Is(err, store.ErrNotFound) {

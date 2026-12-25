@@ -15,6 +15,7 @@ import (
 
 	"github.com/IUCLabs/ccproxy/internal/config"
 	"github.com/IUCLabs/ccproxy/internal/keyauth"
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 	"github.com/IUCLabs/ccproxy/internal/store"
 	"github.com/IUCLabs/ccproxy/internal/vault"
 )
@@ -193,6 +194,7 @@ type dbOpener struct {
 	watchInterval   time.Duration
 	reopenAfter     time.Duration
 	authReopenEvery time.Duration
+	m               *metrics.Metrics
 
 	done chan struct{}
 	// authFailed holds one pending signal that the open store's credentials were rejected.
@@ -355,6 +357,7 @@ func (o *dbOpener) openStore(ctx context.Context, refresh bool) bool {
 			return false
 		}
 		refresh = errors.Is(err, errDBAuth)
+		o.m.DBError()
 		o.log.Warn("database open failed", "err", err, "retry_in", backoff)
 		if o.sleep(ctx, backoff) != nil {
 			return false
@@ -392,7 +395,17 @@ func withStore[T any](o *dbOpener, f func(dbStore) (T, error)) (T, error) {
 	if errors.Is(err, errDBAuth) {
 		o.signalAuthFailure(s)
 	}
+	if isDBError(err) {
+		o.m.DBError()
+	}
 	return v, err
+}
+
+// isDBError reports a failure of the database itself, not a verdict on the
+// request, a store lacking a method or a cancelled caller.
+func isDBError(err error) bool {
+	return err != nil && !isStoreSentinel(err) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, errNoPurge) && !errors.Is(err, errNoAdmin) && !errors.Is(err, errNoCount)
 }
 
 func (o *dbOpener) signalAuthFailure(s dbStore) {

@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 )
 
 // ResponseHeaderTimeout matches Claude Code's default API_TIMEOUT_MS (10 minutes), its per-attempt wait for response headers.
@@ -27,6 +29,10 @@ const OAuthBeta = "oauth-2025-04-20"
 
 // ErrInvalidKey reports that a virtual key is unknown, expired or revoked.
 var ErrInvalidKey = errors.New("invalid key")
+
+// ErrNoSubscription reports a valid key whose role names no enabled
+// subscription.
+var ErrNoSubscription = errors.New("key's role has no enabled subscription")
 
 // Defaults for Options.
 const (
@@ -58,6 +64,10 @@ type Principal struct {
 	// Client identifies the key's holder; requests without a session id stick
 	// to a subscription by it.
 	Client string
+	// Role is the key's role and ClientName its holder's service account or
+	// entity, for metrics.
+	Role       string
+	ClientName string
 }
 
 // Authenticator resolves a virtual key to a Principal, returning ErrInvalidKey
@@ -94,6 +104,8 @@ type Options struct {
 	ReplayBudget int64
 	// Now replaces time.Now in tests.
 	Now func() time.Time
+	// Metrics, if set, records requests, usage and rate limits.
+	Metrics *metrics.Metrics
 }
 
 // Proxy is an http.Handler that authenticates a request and forwards it
@@ -118,6 +130,7 @@ type attempt struct {
 	retryable bool
 	w         *trackingWriter
 	replay    *replay
+	obs       *observation
 	// next and nextToken are set when the request is to be repeated on that subscription.
 	next      *Subscription
 	nextToken string
@@ -148,6 +161,7 @@ func New(upstream string, auth Authenticator, tokens TokenSource, log *slog.Logg
 		opts.Now = time.Now
 	}
 	p := &Proxy{auth: auth, tokens: tokens, log: log, opts: opts, cool: newCooldowns(opts.Now), budget: &budget{max: opts.ReplayBudget}}
+	opts.Metrics.SetCooldownSource(p.cool.remaining)
 	p.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
@@ -183,25 +197,34 @@ func newTransport(headerTimeout time.Duration) *http.Transport {
 }
 
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	key := clientKey(r.Header)
 	if key == "" {
-		p.reject(w, r, "missing")
+		p.reject(w, r, "missing", metrics.RejectMissing)
 		return
 	}
 	principal, err := p.auth.Authenticate(r.Context(), key)
 	if errors.Is(err, ErrInvalidKey) {
-		p.reject(w, r, "invalid")
+		p.reject(w, r, "invalid", metrics.RejectInvalid)
 		return
 	}
-	if err != nil {
-		p.log.Error("key check failed", "path", r.URL.Path, "err", err)
-		WriteError(w, http.StatusServiceUnavailable, "api_error", "key check unavailable")
-		return
-	}
-	if len(principal.Subscriptions) == 0 {
+	if err != nil || len(principal.Subscriptions) == 0 {
+		reason := metrics.RejectUnavailable
+		if err == nil || errors.Is(err, ErrNoSubscription) {
+			reason = metrics.RejectNoSubscription
+		}
+		p.opts.Metrics.AuthRejected(reason)
+		if err != nil {
+			p.log.Error("key check failed", "path", r.URL.Path, "err", err)
+			WriteError(w, http.StatusServiceUnavailable, "api_error", "key check unavailable")
+			return
+		}
 		WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
 		return
 	}
+	tw := &trackingWriter{ResponseWriter: w}
+	o := &observation{principal: principal}
+	defer p.observe(r, tw, o, start)
 	order := rendezvous(principal.Subscriptions, selectionKey(r.Header, principal))
 	var rb *replay
 	var rest io.ReadCloser
@@ -210,13 +233,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			if r.Context().Err() == nil {
 				p.log.Info("reading request body failed", "path", r.URL.Path, "err", err)
-				WriteError(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
+				WriteError(tw, http.StatusBadRequest, "invalid_request_error", "could not read request body")
 			}
 			return
 		}
 		defer rb.release()
 		if rest != nil {
 			defer func() { _ = rest.Close() }()
+		}
+	}
+	if p.opts.Metrics != nil {
+		switch {
+		case rb != nil:
+			o.requestModel = requestModel(rb.buf[:min(len(rb.buf), modelPrefix)])
+		case rest != nil:
+			o.capture = &prefixCapture{ReadCloser: rest}
+			rest = o.capture
+		case r.Body != nil && r.Body != http.NoBody:
+			o.capture = &prefixCapture{ReadCloser: r.Body}
+			r.Body = o.capture
 		}
 	}
 	sub, token, ok := p.token(r.Context(), order, p.cool.pick(order), true)
@@ -226,12 +261,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.log.Error("no subscription token available", "path", r.URL.Path)
-		WriteError(w, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
+		o.class = metrics.ClassUnavailable
+		WriteError(tw, http.StatusServiceUnavailable, "api_error", "subscription unavailable")
 		return
 	}
-	tw := &trackingWriter{ResponseWriter: w}
 	for first := true; ; first = false {
-		a := &attempt{sub: sub, token: token, order: order, retryable: first && rb != nil, w: tw, replay: rb}
+		a := &attempt{sub: sub, token: token, order: order, retryable: first && rb != nil, w: tw, replay: rb, obs: o}
 		req := r.WithContext(context.WithValue(r.Context(), attemptCtxKey{}, a))
 		switch {
 		case rest != nil:
@@ -242,12 +277,69 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			req.Body, req.ContentLength = &replayBody{r: bytes.NewReader(rb.buf)}, int64(len(rb.buf))
 		}
+		o.subscription = sub.Alias
+		// ReverseProxy panics with http.ErrAbortHandler when a stream is cut, so
+		// what the request's metrics need is kept in o for the deferred observe.
 		p.rp.ServeHTTP(tw, req)
 		if a.next == nil {
 			return
 		}
 		p.log.Info("retrying on another subscription", "path", r.URL.Path, "from", sub, "to", *a.next)
 		sub, token = *a.next, a.nextToken
+	}
+}
+
+// observation is what a request's metrics need beyond the response writer.
+type observation struct {
+	principal    Principal
+	subscription string
+	requestModel string
+	capture      *prefixCapture
+	meter        *meter
+	// class, if set, overrides the class derived from the status.
+	class string
+}
+
+func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, start time.Time) {
+	m := p.opts.Metrics
+	if m == nil {
+		return
+	}
+	var u usage
+	if o.meter != nil {
+		u = o.meter.sink.result()
+		if o.meter.sse {
+			m.StreamEnded()
+		}
+	}
+	model := u.model
+	if model == "" && o.capture != nil {
+		model = requestModel(o.capture.prefix())
+	}
+	if model == "" {
+		model = o.requestModel
+	}
+	class := o.class
+	switch {
+	case class != "":
+	case tw.status != 0 && o.meter != nil && !o.meter.eof && r.Context().Err() != nil:
+		class = metrics.ClassCancelled
+	case tw.status != 0 && o.meter != nil && !o.meter.eof:
+		class = metrics.ClassUpstreamError
+	default:
+		class = metrics.Class(tw.status)
+	}
+	var ttfb time.Duration
+	if !tw.first.IsZero() {
+		ttfb = tw.first.Sub(start)
+	}
+	role := o.principal.Role
+	m.ObserveRequest(metrics.Request{
+		Role: role, Subscription: o.subscription, Model: model,
+		Status: tw.status, Class: class, Duration: time.Since(start), TTFB: ttfb,
+	})
+	if u.seen {
+		m.AddTokens(role, o.subscription, model, o.principal.ClientName, u.u)
 	}
 }
 
@@ -277,10 +369,16 @@ func (p *Proxy) token(ctx context.Context, order []Subscription, sub Subscriptio
 // the next subscription that is not cooling down and can supply a token.
 func (p *Proxy) inspect(resp *http.Response) error {
 	a := resp.Request.Context().Value(attemptCtxKey{}).(*attempt)
+	p.opts.Metrics.RateLimit(a.sub.Alias, resp.Header)
 	if p.retry(resp, a) {
 		return errRetry
 	}
 	a.replay.release()
+	if p.opts.Metrics != nil {
+		if a.obs.meter = newMeter(resp); a.obs.meter != nil && a.obs.meter.sse {
+			p.opts.Metrics.StreamStarted()
+		}
+	}
 	return nil
 }
 
@@ -308,7 +406,8 @@ func (p *Proxy) retry(resp *http.Response, a *attempt) bool {
 	return true
 }
 
-func (p *Proxy) reject(w http.ResponseWriter, r *http.Request, reason string) {
+func (p *Proxy) reject(w http.ResponseWriter, r *http.Request, reason, metric string) {
+	p.opts.Metrics.AuthRejected(metric)
 	p.log.Info("request rejected", "path", r.URL.Path, "reason", reason)
 	WriteError(w, http.StatusUnauthorized, "authentication_error", "invalid API key")
 }

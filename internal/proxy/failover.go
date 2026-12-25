@@ -64,10 +64,24 @@ type cooldowns struct {
 	now   func() time.Time
 	mu    sync.Mutex
 	until map[string]time.Time
+	// cooled holds every alias ever cooled, so its gauge reads 0 once over.
+	cooled map[string]bool
 }
 
 func newCooldowns(now func() time.Time) *cooldowns {
-	return &cooldowns{now: now, until: map[string]time.Time{}}
+	return &cooldowns{now: now, until: map[string]time.Time{}, cooled: map[string]bool{}}
+}
+
+// remaining returns the cooldown left of every alias ever cooled.
+func (c *cooldowns) remaining() map[string]time.Duration {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]time.Duration, len(c.cooled))
+	for a := range c.cooled {
+		out[a] = max(c.until[a].Sub(now), 0)
+	}
+	return out
 }
 
 // set cools alias for d, keeping a longer cooldown already running.
@@ -80,6 +94,7 @@ func (c *cooldowns) set(alias string, d time.Duration) {
 			delete(c.until, a)
 		}
 	}
+	c.cooled[alias] = true
 	if t := now.Add(d); t.After(c.until[alias]) {
 		c.until[alias] = t
 	}
@@ -312,15 +327,28 @@ func (p *prefixBody) Close() error {
 type trackingWriter struct {
 	http.ResponseWriter
 	wrote bool
+	// status is the final status sent, 0 until one is.
+	status int
+	// first is when the first body byte was written.
+	first time.Time
 }
 
 func (t *trackingWriter) WriteHeader(code int) {
 	t.wrote = true
+	if t.status == 0 && code >= 200 {
+		t.status = code
+	}
 	t.ResponseWriter.WriteHeader(code)
 }
 
 func (t *trackingWriter) Write(b []byte) (int, error) {
 	t.wrote = true
+	if t.status == 0 {
+		t.status = http.StatusOK
+	}
+	if t.first.IsZero() && len(b) > 0 {
+		t.first = time.Now()
+	}
 	return t.ResponseWriter.Write(b)
 }
 

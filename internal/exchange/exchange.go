@@ -13,6 +13,7 @@ import (
 
 	"github.com/IUCLabs/ccproxy/internal/identity"
 	"github.com/IUCLabs/ccproxy/internal/keyauth"
+	"github.com/IUCLabs/ccproxy/internal/metrics"
 	"github.com/IUCLabs/ccproxy/internal/proxy"
 	"github.com/IUCLabs/ccproxy/internal/store"
 )
@@ -37,6 +38,8 @@ type Store interface {
 // Options tune a Handler. Zero fields take the defaults.
 type Options struct {
 	StoreTimeout time.Duration
+	// Metrics, if set, counts issued keys.
+	Metrics *metrics.Metrics
 	// Now replaces time.Now in tests.
 	Now func() time.Time
 }
@@ -140,6 +143,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.storeFailed(w, err)
 		return
 	}
+	h.opts.Metrics.KeyIssued(role.Name)
 	h.log.Info("key issued", "key_id", k.ID, "role", role.Name, "identity", id, "expires_at", k.ExpiresAt)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
