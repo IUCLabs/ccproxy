@@ -428,6 +428,16 @@ func (m *Metrics) Model(id string) string {
 	return m.models.value(v)
 }
 
+// KnownModel is Model for an id the upstream has not confirmed, such as one
+// from a request body: it never admits a new value, so unknown ids give Other.
+func (m *Metrics) KnownModel(id string) string {
+	v := Model(id)
+	if m == nil || v == None || v == Other {
+		return v
+	}
+	return m.models.lookup(v)
+}
+
 var modelFamilies = map[string]bool{"opus": true, "sonnet": true, "haiku": true, "fable": true}
 
 // Model normalises a model id to its family and version, such as
@@ -524,6 +534,15 @@ func (c *capped) value(s string) string {
 	}
 	c.seen[s] = true
 	return s
+}
+
+func (c *capped) lookup(s string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen[s] {
+		return s
+	}
+	return Other
 }
 
 var cooldownDesc = prometheus.NewDesc(ns+"_subscription_cooldown_seconds",

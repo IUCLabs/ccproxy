@@ -33,6 +33,8 @@ type usage struct {
 	model string
 	u     metrics.Usage
 	seen  bool
+	// errored is set when a stream carried an error event.
+	errored bool
 }
 
 func (u *usage) merge(model string, w *wireUsage) {
@@ -110,6 +112,9 @@ func (s *sseUsage) handle(line []byte) {
 		s.event = ""
 	case bytes.HasPrefix(line, []byte("event:")):
 		s.event = strings.TrimSpace(string(line[len("event:"):]))
+		if s.event == "error" {
+			s.u.errored = true
+		}
 	case bytes.HasPrefix(line, []byte("data:")) && s.interesting():
 		var ev struct {
 			Message struct {

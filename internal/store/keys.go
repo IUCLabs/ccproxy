@@ -324,7 +324,7 @@ GROUP BY role`)
 		var role string
 		var n int64
 		if err := rows.Scan(&role, &n); err != nil {
-			return nil, err
+			return nil, mapErr(err)
 		}
 		out[role] = n
 	}

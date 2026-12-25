@@ -129,6 +129,26 @@ func TestModelCap(t *testing.T) {
 	}
 }
 
+func TestKnownModelNeverAdmits(t *testing.T) {
+	m := New()
+	for a := 1; a <= 9; a++ {
+		for b := 0; b <= 9; b++ {
+			if got := m.KnownModel(fmt.Sprintf("claude-opus-%d-%d", a, b)); got != Other {
+				t.Fatalf("unadmitted model = %q, want %q", got, Other)
+			}
+		}
+	}
+	if got := m.Model("claude-sonnet-4-5-20250929"); got != "claude-sonnet-4-5" {
+		t.Fatalf("model after unconfirmed ones = %q, want it admitted", got)
+	}
+	if got := m.KnownModel("claude-sonnet-4-5"); got != "claude-sonnet-4-5" {
+		t.Errorf("known model = %q, want claude-sonnet-4-5", got)
+	}
+	if got := m.KnownModel(""); got != None {
+		t.Errorf("empty model = %q, want %q", got, None)
+	}
+}
+
 func TestClass(t *testing.T) {
 	for code, want := range map[int]string{
 		0: ClassCancelled, 200: ClassOK, 304: ClassOK, 400: ClassClientError, 401: ClassAuth, 403: ClassAuth,

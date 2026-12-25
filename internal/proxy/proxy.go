@@ -211,6 +211,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.reject(w, r, "invalid", metrics.RejectInvalid)
 		return
 	}
+	if err != nil && r.Context().Err() != nil {
+		p.log.Info("client cancelled", "path", r.URL.Path)
+		return
+	}
 	if err != nil || len(principal.Subscriptions) == 0 {
 		reason := metrics.RejectUnavailable
 		if err == nil || errors.Is(err, ErrNoSubscription) {
@@ -321,11 +325,14 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 		}
 	}
 	model := u.model
-	if model == "" && o.capture != nil {
-		model = requestModel(o.capture.prefix())
-	}
 	if model == "" {
-		model = o.requestModel
+		if o.capture != nil {
+			model = requestModel(o.capture.prefix())
+		}
+		if model == "" {
+			model = o.requestModel
+		}
+		model = m.KnownModel(model)
 	}
 	class := o.class
 	switch {
@@ -337,6 +344,8 @@ func (p *Proxy) observe(r *http.Request, tw *trackingWriter, o *observation, sta
 		if o.meter.err != nil && !errors.Is(o.meter.err, context.Canceled) && r.Context().Err() == nil {
 			class = metrics.ClassUpstreamError
 		}
+	case u.errored:
+		class = metrics.ClassUpstreamError
 	default:
 		class = metrics.Class(tw.status)
 	}

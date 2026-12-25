@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -127,7 +128,7 @@ func TestRequestModel(t *testing.T) {
 
 type metricAuth struct{}
 
-func (metricAuth) Authenticate(_ context.Context, key string) (Principal, error) {
+func (metricAuth) Authenticate(ctx context.Context, key string) (Principal, error) {
 	switch key {
 	case goodKey:
 		return Principal{Subscriptions: []Subscription{subA}, Client: "ent-1\x00ns/sa", Role: "agents", ClientName: "ns/sa"}, nil
@@ -135,6 +136,9 @@ func (metricAuth) Authenticate(_ context.Context, key string) (Principal, error)
 		return Principal{}, ErrNoSubscription
 	case "sk-ccp-down":
 		return Principal{}, context.DeadlineExceeded
+	case "sk-ccp-hang":
+		<-ctx.Done()
+		return Principal{}, fmt.Errorf("key lookup: %w", ctx.Err())
 	}
 	return Principal{}, ErrInvalidKey
 }
@@ -251,10 +255,13 @@ func TestJSONResponseUsageAndRequestModelFallback(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, `{"model":"claude-haiku-4-5-20251001","usage":{"input_tokens":3,"output_tokens":4}}`)
 	})
-	for _, fail := range []bool{false, true} {
-		req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-1-20250805","messages":[]}`))
+	for _, c := range []struct {
+		model string
+		fail  bool
+	}{{"claude-opus-4-1-20250805", false}, {"claude-opus-4-1-20250805", true}, {"claude-haiku-4-5", true}} {
+		req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"`+c.model+`","messages":[]}`))
 		req.Header.Set("X-Api-Key", goodKey)
-		if fail {
+		if c.fail {
 			req.Header.Set("X-Fail", "1")
 		}
 		resp, err := client.Do(req)
@@ -264,11 +271,12 @@ func TestJSONResponseUsageAndRequestModelFallback(t *testing.T) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}
-	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 2 })
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 3 })
 	want := `
 # HELP ccproxy_requests_total Authenticated API requests by role, subscription alias, model family, status code and class.
 # TYPE ccproxy_requests_total counter
-ccproxy_requests_total{class="client_error",model="claude-opus-4-1",role="agents",status="400",subscription="sub-a"} 1
+ccproxy_requests_total{class="client_error",model="claude-haiku-4-5",role="agents",status="400",subscription="sub-a"} 1
+ccproxy_requests_total{class="client_error",model="other",role="agents",status="400",subscription="sub-a"} 1
 ccproxy_requests_total{class="ok",model="claude-haiku-4-5",role="agents",status="200",subscription="sub-a"} 1
 `
 	if err := testutil.GatherAndCompare(m.Gatherer(), strings.NewReader(want), "ccproxy_requests_total"); err != nil {
@@ -308,6 +316,98 @@ ccproxy_auth_rejected_total{reason="unavailable"} 1
 	}
 	if got := counterValue(m, "ccproxy_requests_total"); got != 0 {
 		t.Errorf("requests_total = %v, want 0 for rejected requests", got)
+	}
+}
+
+func TestClientGoneDuringAuthNotRejected(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("request reached upstream")
+	}))
+	defer up.Close()
+	m := metrics.New()
+	p, err := New(up.URL, metricAuth{}, stubTokens{}, slog.New(slog.DiscardHandler), Options{Metrics: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		p.ServeHTTP(w, r)
+	}))
+	ctx, cancel := context.WithCancel(t.Context())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1/messages", nil)
+	req.Header.Set("X-Api-Key", "sk-ccp-hang")
+	errc := make(chan error, 1)
+	go func() {
+		resp, err := srv.Client().Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		errc <- err
+	}()
+	<-entered
+	cancel()
+	if err := <-errc; err == nil {
+		t.Error("request succeeded, want it cancelled")
+	}
+	srv.Close()
+	if got := counterValue(m, "ccproxy_auth_rejected_total"); got != 0 {
+		t.Errorf("auth_rejected_total = %v, want 0 when the client went away", got)
+	}
+}
+
+func TestRequestModelsCannotFillModelCap(t *testing.T) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if requestModel(body) != "claude-sonnet-4-5" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"not_found_error","message":"model"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1,"output_tokens":1}}`)
+	})
+	send := func(model string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"`+model+`"}`))
+		req.Header.Set("X-Api-Key", goodKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	for i := range metrics.MaxModels {
+		send(fmt.Sprintf("claude-opus-%d-%d", i/10+1, i%10))
+	}
+	send("claude-sonnet-4-5")
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == metrics.MaxModels+1 })
+	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"model": "claude-sonnet-4-5", "status": "200"}); got != 1 {
+		t.Error("real model lost its label after rejected made-up ones")
+	}
+	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"model": metrics.Other, "status": "404"}); got != metrics.MaxModels {
+		t.Errorf("rejected made-up models labelled other = %v, want %d", got, metrics.MaxModels)
+	}
+}
+
+func TestStreamErrorEventIsUpstreamError(t *testing.T) {
+	m, url, client := newMetricProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sseStream[:strings.Index(sseStream, "event: content_block_start")])
+		_, _ = io.WriteString(w, "event: error\n"+`data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`+"\n\n")
+	})
+	req, _ := http.NewRequest(http.MethodPost, url+"/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5"}`))
+	req.Header.Set("X-Api-Key", goodKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	waitFor(t, func() bool { return counterValue(m, "ccproxy_requests_total") == 1 })
+	if got := counterMatch(m, "ccproxy_requests_total", map[string]string{"class": metrics.ClassUpstreamError, "status": "200"}); got != 1 {
+		t.Error("stream ending after an error event not counted as upstream_error")
 	}
 }
 

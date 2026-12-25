@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,58 +140,53 @@ func TestServeExposesMetrics(t *testing.T) {
 	if err := os.WriteFile(dev, []byte(`{"subscription":{"name":"user@example.com","oauth_token":"sk-ant-oat01-example"},"key_sha256":["`+hex.EncodeToString(sum[:])+`"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addr, metricsAddr := freeAddr(t), freeAddr(t)
 	for k, v := range map[string]string{
-		"LISTEN_ADDR": addr, "METRICS_ADDR": metricsAddr, "UPSTREAM_URL": upstream.URL, "DEV_CONFIG_FILE": dev,
+		"LISTEN_ADDR": "127.0.0.1:0", "METRICS_ADDR": "127.0.0.1:0", "UPSTREAM_URL": upstream.URL, "DEV_CONFIG_FILE": dev,
 		"VAULT_ADDR": "", "DB_HOST": "", "OIDC_ISSUER_URL": "",
 	} {
 		t.Setenv(k, v)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { _, err := run(ctx, "serve"); done <- err }()
+	var out syncBuffer
+	go func() { done <- runTo(ctx, &out, "serve") }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("serve: %v", err)
 		}
 	}()
+	addr, metricsAddr := listeningAddrs(t, &out)
 
-	var resp *http.Response
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-5"}`))
-		req.Header.Set("X-Api-Key", key)
-		var err error
-		if resp, err = http.DefaultClient.Do(req); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("proxy not up within 10s")
-		}
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/messages", strings.NewReader(`{"model":"claude-opus-4-5"}`))
+	req.Header.Set("X-Api-Key", key)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 
+	wants := []string{
+		`ccproxy_requests_total{class="ok",model="claude-opus-4-5",role="dev",status="200",subscription="dev"} 1`,
+		`ccproxy_tokens_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev",type="output"} 20`,
+		`ccproxy_subscription_ratelimit_utilization{subscription="dev",window="7d"} 0.5`,
+	}
 	var body string
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		r, err := http.Get("http://" + metricsAddr + "/metrics")
-		if err == nil {
+		if r, err := http.Get("http://" + metricsAddr + "/metrics"); err == nil {
 			b, _ := io.ReadAll(r.Body)
 			_ = r.Body.Close()
 			body = string(b)
-			if strings.Contains(body, "ccproxy_requests_total{") {
+			if containsAll(body, wants) {
 				break
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no requests_total on /metrics:\n%s", body)
+			break
 		}
 	}
-	for _, want := range []string{
-		`ccproxy_requests_total{class="ok",model="claude-opus-4-5",role="dev",status="200",subscription="dev"} 1`,
-		`ccproxy_tokens_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev",type="output"} 20`,
-		`ccproxy_subscription_ratelimit_utilization{subscription="dev",window="7d"} 0.5`,
-	} {
+	for _, want := range wants {
 		if !strings.Contains(body, want) {
 			t.Errorf("/metrics lacks %s", want)
 		}
@@ -209,13 +204,32 @@ func TestServeExposesMetrics(t *testing.T) {
 	}
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func containsAll(s string, subs []string) bool {
+	for _, sub := range subs {
+		if !strings.Contains(s, sub) {
+			return false
+		}
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	return true
+}
+
+// listeningAddrs waits for serve's startup log line and returns the API and
+// metrics addresses it bound.
+func listeningAddrs(t *testing.T, out *syncBuffer) (addr, metricsAddr string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		for line := range strings.SplitSeq(out.String(), "\n") {
+			var l struct {
+				Msg         string `json:"msg"`
+				Addr        string `json:"addr"`
+				MetricsAddr string `json:"metrics_addr"`
+			}
+			if json.Unmarshal([]byte(line), &l) == nil && l.Msg == "ccproxy listening" {
+				return l.Addr, l.MetricsAddr
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no startup log within 10s:\n%s", out.String())
+		}
+	}
 }
