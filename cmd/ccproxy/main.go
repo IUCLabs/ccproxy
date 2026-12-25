@@ -71,6 +71,13 @@ func newServeCmd() *cobra.Command {
 			var m *metrics.Metrics
 			if cfg.MetricsAddr != "" {
 				m = metrics.New()
+				if cfg.PricingFile != "" {
+					pricing, err := metrics.LoadPricing(cfg.PricingFile)
+					if err != nil {
+						return err
+					}
+					m.SetPricing(pricing)
+				}
 			}
 
 			if cfg.DB.Enabled() && cfg.DevConfigFile != "" {

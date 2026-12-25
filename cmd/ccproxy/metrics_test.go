@@ -194,6 +194,7 @@ func TestServeExposesMetrics(t *testing.T) {
 	wants := []string{
 		`ccproxy_requests_total{class="ok",model="claude-opus-4-5",role="dev",status="200",subscription="dev"} 1`,
 		`ccproxy_tokens_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev",type="output"} 20`,
+		`ccproxy_cost_usd_total{client="dev",model="claude-opus-4-5",role="dev",subscription="dev"} 0.00055`,
 		`ccproxy_subscription_ratelimit_utilization{subscription="dev",window="7d"} 0.5`,
 	}
 	var body string

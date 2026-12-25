@@ -216,6 +216,7 @@ func TestServeRejectsBadConfig(t *testing.T) {
 		{"bad vault request timeout", "VAULT_REQUEST_TIMEOUT", "0s"},
 		{"http vault addr", "VAULT_ADDR", "http://vault.example.com:8200"},
 		{"bad insecure flag", "VAULT_ALLOW_INSECURE_HTTP", "maybe"},
+		{"missing pricing file", "PRICING_FILE", "/nonexistent/pricing.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
@@ -224,6 +225,19 @@ func TestServeRejectsBadConfig(t *testing.T) {
 				t.Fatal("serve succeeded")
 			}
 		})
+	}
+}
+
+func TestServeRejectsInvalidPricingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pricing.json")
+	if err := os.WriteFile(path, []byte(`{"claude-opus-4-8": {"input": -1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:0")
+	t.Setenv("PRICING_FILE", path)
+	_, err := run(t.Context(), "serve")
+	if err == nil || !strings.Contains(err.Error(), "pricing file") {
+		t.Fatalf("serve error = %v, want a pricing file error", err)
 	}
 }
 

@@ -69,6 +69,7 @@ body; only the shutdown drain can end a stream early.
 |---|---|---|
 | `LISTEN_ADDR` | `:8000` | Listen address |
 | `METRICS_ADDR` | `:9090` | Listen address of the Prometheus `/metrics` endpoint; empty disables it |
+| `PRICING_FILE` | unset | JSON file of model prices that add to or replace the built-in ones for `ccproxy_cost_usd_total`; read only when metrics are on, and an invalid file stops startup. See [Cost estimate](#cost-estimate) |
 | `UPSTREAM_URL` | `https://api.anthropic.com` | Anthropic API base URL |
 | `DEV_CONFIG_FILE` | unset | Development config file, only without `DB_HOST`; with neither set every API request is rejected |
 | `DRAIN_TIMEOUT` | `10m` | Longest wait for requests in flight at shutdown, as a Go duration |
@@ -192,6 +193,8 @@ tokens and session ids are never labels.
 |---|---|
 | `ccproxy_requests_total` | `role`, `subscription`, `model`, `status`, `class` (`ok`, `client_error`, `auth`, `rate_limited`, `upstream_error`, `unavailable`, `cancelled`) |
 | `ccproxy_tokens_total` | `role`, `subscription`, `model`, `client`, `type` (`input`, `output`, `cache_creation`, `cache_read`) |
+| `ccproxy_cost_usd_total` | `role`, `subscription`, `model`, `client` |
+| `ccproxy_cost_unpriced_tokens_total` | `model` |
 | `ccproxy_request_duration_seconds` | `role`, `subscription`, `model` |
 | `ccproxy_time_to_first_byte_seconds` | `role`, `subscription`, `model` |
 | `ccproxy_streams_in_flight` | |
@@ -214,6 +217,44 @@ read. The rate-limit gauges hold the last `anthropic-ratelimit-unified-*`
 headers seen per subscription: `<window>-utilization`, `-remaining` and
 `-reset` for each window the upstream sends, such as `5h` or `7d`, and the
 unprefixed ones as window `overall`.
+
+#### Cost estimate
+
+`ccproxy_cost_usd_total` is an estimate of what the same tokens would cost at
+Anthropic's API list prices, in USD. Subscriptions are not billed per token,
+so it is not a bill: use it to compare usage across roles, clients and models.
+It has the labels of `ccproxy_tokens_total` without `type`.
+
+Each response's usage is priced by its model label: input, cache read and
+output tokens at their rates, and cache writes at the 5-minute or 1-hour rate
+from `usage.cache_creation`; cache writes without that breakdown are priced at
+the 5-minute rate. Claude Haiku 5.5 prices the whole request at its higher
+tier when the prompt (input plus cache read plus cache write tokens) exceeds
+100,000 tokens. Tokens of a model with no price add no cost and are counted
+in `ccproxy_cost_unpriced_tokens_total` instead. Not modelled: the fast mode
+premium, the 1.1x `inference_geo` multiplier and server tool charges such as
+web search.
+
+`PRICING_FILE` adds or replaces models, keyed by model label, in USD per
+million tokens. Every rate is required and must be a non-negative number;
+`tier` is optional and prices the whole request at its rates when the prompt
+exceeds `above_prompt_tokens`:
+
+```json
+{
+  "claude-opus-4-8": {"input": 5, "cache_write_5m": 6.25, "cache_write_1h": 10, "cache_read": 0.5, "output": 25},
+  "claude-haiku-5-5": {
+    "input": 0.1, "cache_write_5m": 0.125, "cache_write_1h": 0.2, "cache_read": 0.01, "output": 0.5,
+    "tier": {"above_prompt_tokens": 100000, "input": 0.5, "cache_write_5m": 0.625, "cache_write_1h": 1, "cache_read": 0.05, "output": 2.5}
+  }
+}
+```
+
+Estimated spend per role over the last day:
+
+```promql
+sum by (role) (increase(ccproxy_cost_usd_total[1d]))
+```
 
 ### Key exchange
 
