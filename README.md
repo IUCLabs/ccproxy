@@ -37,9 +37,10 @@ logged.
 
 Every other path returns 404. With `OIDC_ISSUER_URL` set, an unknown
 `/ccproxy/v1/` path is checked for an admin identity token first, so it
-answers 401 without one and 404 with one. `/readyz` returns 503 while neither `DB_HOST`
-nor `DEV_CONFIG_FILE` is set, until the first Vault login succeeds when Vault is configured, or
-until the database has first been opened when `DB_HOST` is set. A database that
+answers 401 without one and 404 with one. `/readyz` returns 503 while
+neither `DB_HOST` nor `DEV_CONFIG_FILE` is set, until the first Vault login
+succeeds when Vault is configured, or until the database has first been
+opened when `DB_HOST` is set. A database that
 stops answering pings after that does not make the replica unready, so during
 an outage the Service keeps routing to it and cached keys keep working through
 the stale grace.

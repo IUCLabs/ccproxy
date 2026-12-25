@@ -231,8 +231,11 @@ life of its cached key:
 - `DELETE /ccproxy/v1/keys/{id}` and `POST /ccproxy/v1/keys/revoke`
 - `DELETE /ccproxy/v1/roles/{name}`
 - `PUT /ccproxy/v1/roles/{name}` with a changed `subscriptions` list
-- `PUT /ccproxy/v1/subscriptions/{alias}` with `enabled: false`, or with a
-  new `name`
+- `PUT /ccproxy/v1/subscriptions/{alias}` with a changed `enabled`, or with
+  a new `name`
+
+A key whose role has no enabled subscription gets a 503 `api_error` on every
+request.
 
 While the database cannot answer, a replica keeps serving a cached key as it
 was for 30 seconds plus a 5-minute stale grace, so up to 5 minutes 30

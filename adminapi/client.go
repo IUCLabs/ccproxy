@@ -237,7 +237,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, in, 
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	var hc http.Client
+	hc := *http.DefaultClient
 	if c.HTTPClient != nil {
 		hc = *c.HTTPClient
 	}
